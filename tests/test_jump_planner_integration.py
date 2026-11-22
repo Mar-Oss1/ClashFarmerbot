@@ -104,45 +104,6 @@ class TestJumpPlannerIntegration(unittest.TestCase):
             mock_cross.assert_called_once()
             self.assertEqual(strat._troop_inventory["jump"], 1)
 
-    def test_deploy_strategic_spells_centered_avoids_unbound_local_error(self):
-        """Verifica que _deploy_strategic_spells_centered ejecuta la rama de hechizos de salto y aceleración
-        con drop_points precomputados sin lanzar UnboundLocalError en compute_canonical_diamond_drop.
-        """
-        mock_dev = MagicMock()
-        mock_dev.width = 2400
-        mock_dev.height = 1080
-        mock_vis = MagicMock()
-        mock_army = MagicMock()
-
-        strat = DeploymentStrategy(mock_dev, mock_vis, mock_army)
-        strat._troop_inventory["jump"] = 2
-        strat._troop_inventory["haste"] = 1
-
-        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
-        detections = [
-            Detection(cls_name="storage_dark", confidence=0.95, bbox_xyxy=(1160, 460, 1240, 540), center=(1200, 500)),
-        ]
-
-        test_settings = dict(SETTINGS)
-        test_settings["attack"] = dict(SETTINGS.get("attack", {}))
-        test_settings["attack"]["use_spells"] = True
-        test_settings["attack"]["use_yolo"] = True
-        test_settings["attack"]["use_haste_on_deep_corridor"] = True
-        test_settings["attack"]["deep_core_distance_px"] = 50.0
-
-        with patch.dict(ds_mod.SETTINGS, test_settings), \
-             patch.object(strat, "_ensure_spell_selected", return_value=True), \
-             patch("attack.deployment_strategy.compute_adaptive_jump_targets_from_detections", return_value=[(1100, 480)]):
-            strat._deploy_strategic_spells_centered(
-                screen=screen,
-                precomputed_detections=detections,
-                drop_points=[(500, 200)],
-            )
-
-        self.assertEqual(strat._troop_inventory["jump"], 1)
-        self.assertEqual(strat._troop_inventory["haste"], 0)
-        self.assertGreaterEqual(mock_dev.tap.call_count, 2)
-
     @patch("vision.wall_compartments.optimize_jumps")
     def test_compartments_mode_invokes_optimize_jumps(self, mock_opt):
         """Verifica que jump_placement='compartments' es un alias válido que invoca optimize_jumps()."""

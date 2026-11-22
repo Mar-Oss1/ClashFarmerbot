@@ -22,7 +22,6 @@ from attack import jump_planner
 from attack.jump_planner import (
     find_wall_crossings,
     plan_flank_jump_crossings,
-    compute_canonical_diamond_drop,
 )
 from humanizer.behavior import HumanBehavior
 from core.logger import get_logger
@@ -159,7 +158,71 @@ CANONICAL_RX_GRASS = 955.0
 CANONICAL_RY_GRASS = 715.0
 
 
+def compute_canonical_diamond_drop(
+    building_center: tuple[float, float],
+    center_pt: tuple[float, float] = CANONICAL_CENTER,
+    rx_grass: float = CANONICAL_RX_GRASS,
+    ry_grass: float = CANONICAL_RY_GRASS,
+    safe_y_min: int = 138,
+    safe_y_max: int = 845,
+    safe_x_min: int = 120,
+    safe_x_max: int = 2280,
+) -> tuple[int, int]:
+    """
+    Calcula el punto de drop exacto sobre el anillo de césped exterior legal (2-2.5 tiles fuera de la aldea):
+    1. Traza el rayo director u desde el centro de la aldea C pasando por el centro del edificio B.
+    2. Calcula la intersección analítica exacta con el rombo canónico exterior:
+       |x - Cx| / Rx + |y - Cy| / Ry = 1
+       t = 1.0 / (|ux| / Rx + |uy| / Ry)
+    3. Si la coordenada Y toca el HUD superior (y < safe_y_min) o las cartas inferiores (y > safe_y_max),
+       desliza el punto sobre el perímetro del rombo hacia los flancos seguros sin penetrar hacia el centro.
+    """
+    import numpy as np
 
+    cx, cy = center_pt
+    bx, by = building_center
+    dx = float(bx - cx)
+    dy = float(by - cy)
+    dist = float(np.hypot(dx, dy))
+
+    if dist < 1e-3:
+        ux, uy = 0.0, 1.0
+    else:
+        ux, uy = dx / dist, dy / dist
+
+    # Intersección analítica del rayo con el rombo canónico
+    denom = (abs(ux) / rx_grass) + (abs(uy) / ry_grass)
+    t_intersec = 1.0 / max(denom, 1e-5)
+
+    # Margen de seguridad calibrado (+32 px más afuera en el pasto legal para evitar cualquier saliente de muro)
+    margin = 32.0
+    drop_x = cx + (t_intersec + margin) * ux
+    drop_y = cy + (t_intersec + margin) * uy
+
+    # Si el punto cae sobre el HUD superior (y < safe_y_min), proyectar sobre la arista del rombo a safe_y_min
+    if drop_y < safe_y_min:
+        target_y = float(safe_y_min)
+        # Despejar X de la ecuación del rombo: |x - cx| = Rx * (1 - |target_y - cy| / Ry)
+        rem_y = abs(target_y - cy) / ry_grass
+        span_x = rx_grass * max(0.0, 1.0 - rem_y)
+        # Mantener el signo lateral respecto a dx
+        sign_x = 1.0 if dx >= 0 else -1.0
+        drop_x = cx + sign_x * (span_x + margin)
+        drop_y = target_y
+
+    # Si el punto cae sobre las cartas de tropa (y > safe_y_max), proyectar sobre la arista a safe_y_max
+    elif drop_y > safe_y_max:
+        target_y = float(safe_y_max)
+        rem_y = abs(target_y - cy) / ry_grass
+        span_x = rx_grass * max(0.0, 1.0 - rem_y)
+        sign_x = 1.0 if dx >= 0 else -1.0
+        drop_x = cx + sign_x * (span_x + margin)
+        drop_y = target_y
+
+    # Clamping estricto de pantalla
+    final_x = int(np.clip(drop_x, safe_x_min, safe_x_max))
+    final_y = int(np.clip(drop_y, safe_y_min, safe_y_max))
+    return final_x, final_y
 
 
 
@@ -953,6 +1016,7 @@ class DeploymentStrategy:
                     )
 
                 if drop_points is None and detections:
+                    from attack.jump_planner import compute_canonical_diamond_drop
                     loot_targets = [
                         d for d in detections
                         if getattr(d, "cls_name", "").startswith("storage") or getattr(d, "cls_name", "") == "town_hall"
@@ -1252,53 +1316,171 @@ class DeploymentStrategy:
         # pos_east: input swipe 1800 540 500 540 450
         # pos_north: input swipe 1200 280 1200 750 450
         """
-        log.info("👁️ Fase de Reconocimiento: Iniciando recorrido panorámico por la aldea rival (2 tomas)...")
+        log.info("👁️ Fase de Reconocimiento: Iniciando recorrido panorámico por la aldea rival...")
         self._pending_extreme_targets = []
+        self.device.zoom_out()
 
-        # Legacy audit reference strings for test suite contrast verification:
-        # pos_south: input swipe 1200 750 1200 280 450
-        # pos_east: input swipe 1800 540 500 540 450
-        # pos_north: input swipe 1200 280 1200 750 450
-        # Flanco Oeste
+        detector = get_detector()
 
-        from core.camera_survey import CameraSurveyController
-        self.survey_controller = CameraSurveyController(self.device)
-        self.global_map = self.survey_controller.execute_two_shot_survey()
+        def _filter_hud_dets(raw_dets: list[Detection], fh: int, fw: int) -> list[Detection]:
+            h_mask = get_battle_hud_mask(fh, fw)
+            valid = []
+            for d in raw_dets:
+                if d.confidence < 0.50:
+                    continue
+                cx, cy = d.center
+                if 0 <= cy < fh and 0 <= cx < fw and h_mask[cy, cx] > 0:
+                    continue
+                bx1, by1, bx2, by2 = d.bbox_xyxy
+                crop = h_mask[max(0, by1):min(fh, by2), max(0, bx1):min(fw, bx2)]
+                if crop.size > 0 and np.mean(crop > 0) > 0.15:
+                    continue
+                valid.append(d)
+            return valid
 
-        screen_centered = (
-            self.survey_controller.last_img_a
-            if self.survey_controller.last_img_a is not None
-            else self.device.screenshot()
-        )
-        center_detections = self.global_map.buildings
+        # Captura central maestra
+        screen_center = self.device.screenshot()
+        h, w = screen_center.shape[:2] if screen_center is not None else (1080, 2400)
 
-        # Sondeo de la retícula roja de exclusión sobre las detecciones consolidadas
+        # Detección inicial sobre el centro
+        center_detections: list[Detection] = []
+        if detector and detector.is_ready() and screen_center is not None:
+            raw_center_dets = detector.detect(screen_center)
+            center_detections = _filter_hud_dets(raw_center_dets, h, w)
+
+        # Sondeo de la retícula roja de exclusión usando ÚNICAMENTE detecciones centrales
         green_hull = self._detect_red_exclusion_boundary(detections=center_detections)
 
-        # Generar diagnóstico visual stitched_panorama.png de forma asíncrona
-        try:
-            import os
-            os.makedirs("logs/yolo", exist_ok=True)
-            if SETTINGS.get("debug", {}).get("save_debug_images", True):
-                pano_dbg = self.global_map.render_debug_overlay()
-                save_debug_image_async("logs/yolo/stitched_panorama.png", pano_dbg)
-        except Exception as e_pano:
-            log.debug("Error generando stitched_panorama.png: %s", e_pano)
+        # Paneos y costura milimétrica si enable_camera_pan está activo
+        frame_south = None
+        frame_north = None
+        shifts: dict[str, tuple[int, int, np.ndarray]] = {}
+
+        deploy_mode = SETTINGS.get("attack", {}).get("deployment_mode", "targeted_corridors")
+        if deploy_mode != "structure_quota_deployment" and SETTINGS.get("attack", {}).get("enable_camera_pan", True):
+            # 1. Paneo Sur
+            log.info("🔍 Recorrido de cámara: Inspeccionando Flanco Sur / Suroeste...")
+            self.device.d.shell("input swipe 1200 760 1200 260 450")
+            time.sleep(0.65)
+            try:
+                frame_south = self.device.screenshot()
+            except Exception as e_s:
+                log.debug("Captura omitida en barrido Sur: %s", e_s)
+
+            # 2. Paneo Norte
+            log.info("🔍 Recorrido de cámara: Inspeccionando Flanco Norte / Noroeste...")
+            self.device.d.shell("input swipe 1200 240 1200 820 500")
+            time.sleep(0.65)
+            try:
+                frame_north = self.device.screenshot()
+            except Exception as e_n:
+                log.debug("Captura omitida en barrido Norte: %s", e_n)
+
+            # 3. Regresar al Centro mediante desplazamiento recíproco y estabilizar
+            log.info("🔍 Recorrido de cámara: Regresando y estabilizando vista global en el Centro...")
+            self.device.d.shell("input swipe 1200 820 1200 240 500")
+            time.sleep(0.50)
+            self.device.d.shell("input swipe 1200 260 1200 760 450")
+            time.sleep(0.50)
+            self.device.zoom_out()
+            time.sleep(0.60)
+
+            pan_records = [
+                ("Sur", frame_south, "south"),
+                ("Norte", frame_north, "north"),
+            ]
+
+            for pan_name, pan_img, flank in pan_records:
+                if pan_img is None or screen_center is None:
+                    continue
+                shift = self._compute_exact_camera_shift(screen_center, pan_img)
+                if shift is None:
+                    continue
+                dx, dy = shift
+                shifts[flank] = (dx, dy, pan_img)
+                log.info("📐 Costura %s calculada con éxito: shift=(%d, %d)", pan_name, dx, dy)
+
+                if detector and detector.is_ready():
+                    raw_pan = detector.detect(pan_img)
+                    valid_pan = _filter_hud_dets(raw_pan, pan_img.shape[0], pan_img.shape[1])
+                    for d_pan in valid_pan:
+                        gcx = int(d_pan.center[0] + dx)
+                        gcy = int(d_pan.center[1] + dy)
+                        gbx1 = int(d_pan.bbox_xyxy[0] + dx)
+                        gby1 = int(d_pan.bbox_xyxy[1] + dy)
+                        gbx2 = int(d_pan.bbox_xyxy[2] + dx)
+                        gby2 = int(d_pan.bbox_xyxy[3] + dy)
+                        pan_box = (gbx1, gby1, gbx2, gby2)
+
+                        is_dup = False
+                        for ex in center_detections:
+                            dist = float(np.hypot(ex.center[0] - gcx, ex.center[1] - gcy))
+                            iou = self._boxes_iou_xyxy(pan_box, ex.bbox_xyxy)
+                            if dist < 52.0 or iou > 0.25:
+                                is_dup = True
+                                if d_pan.confidence > ex.confidence:
+                                    ex.confidence = d_pan.confidence
+                                break
+
+                        if is_dup:
+                            continue
+
+                        # Estructura nueva
+                        if 120 <= gcx <= 2280 and 140 <= gcy <= 845:
+                            center_detections.append(
+                                Detection(
+                                    cls_name=d_pan.cls_name,
+                                    confidence=d_pan.confidence,
+                                    bbox_xyxy=pan_box,
+                                    center=(gcx, gcy)
+                                )
+                            )
+                        elif (flank == "south" and gcy > 845) or (flank == "north" and gcy < 140):
+                            self._pending_extreme_targets.append({
+                                "flank": flank,
+                                "det_in_pan": d_pan,
+                                "shift": (dx, dy),
+                                "global_center": (gcx, gcy)
+                            })
+
+            # Generar diagnóstico visual stitched_panorama.png
+            try:
+                import os
+                os.makedirs("logs/yolo", exist_ok=True)
+                if screen_center is not None:
+                    pano_dbg = screen_center.copy()
+                    for flank, (s_dx, s_dy, p_img) in shifts.items():
+                        color = (0, 165, 255) if flank == "south" else (255, 165, 0)
+                        rx1 = int(np.clip(-s_dx, 0, w - 1))
+                        ry1 = int(np.clip(-s_dy, 0, h - 1))
+                        rx2 = int(np.clip(-s_dx + p_img.shape[1], 0, w - 1))
+                        ry2 = int(np.clip(-s_dy + p_img.shape[0], 0, h - 1))
+                        cv2.rectangle(pano_dbg, (rx1, ry1), (rx2, ry2), color, 2)
+                        cv2.putText(pano_dbg, f"{flank} ({s_dx},{s_dy})", (rx1 + 20, ry1 + 35),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
+                    for d in center_detections:
+                        bx1, by1, bx2, by2 = d.bbox_xyxy
+                        cv2.rectangle(pano_dbg, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
+                    for ext in self._pending_extreme_targets:
+                        egcx, egcy = ext["global_center"]
+                        cv2.circle(pano_dbg, (int(np.clip(egcx, 0, w - 1)), int(np.clip(egcy, 0, h - 1))), 14, (0, 0, 255), -1)
+                    if SETTINGS.get("debug", {}).get("save_debug_images", True):
+                        save_debug_image_async("logs/yolo/stitched_panorama.png", pano_dbg)
+            except Exception as e_pano:
+                log.debug("Error generando stitched_panorama.png: %s", e_pano)
 
         storages = [d for d in center_detections if "storage" in d.cls_name]
         collectors = [d for d in center_detections if "collector" in d.cls_name]
         th = [d for d in center_detections if d.cls_name == "town_hall"]
-        fh = screen_centered.shape[0] if screen_centered is not None else 1080
-        center_y = fh * 0.50
+        center_y = h * 0.50
         north_storages = [d for d in storages if d.center[1] < center_y]
         south_storages = [d for d in storages if d.center[1] >= center_y]
 
         log.info(
-            "📊 Reconocimiento completado: %d almacenes (%d Norte, %d Sur), %d recolectores, %d TH detectados en el mapa global.",
-            len(storages), len(north_storages), len(south_storages), len(collectors), len(th)
+            "📊 Reconocimiento completado: %d almacenes (%d Norte, %d Sur), %d recolectores, %d TH detectados (%d extremos pendientes).",
+            len(storages), len(north_storages), len(south_storages), len(collectors), len(th),
+            len(self._pending_extreme_targets)
         )
-
-        return screen_centered, center_detections, green_hull
 
         return screen_center, center_detections, green_hull
 
@@ -2052,40 +2234,11 @@ class DeploymentStrategy:
         should_pan = enable_pan and (enable_full_cross_pan or len(unreached) >= min_unreached)
 
         if should_pan:
-            if hasattr(self, "survey_controller") and hasattr(self, "global_map") and not enable_full_cross_pan:
-                # EJE VERTICAL ESTRICTO (Restricción 1): Reposicionamiento exclusivo en corredor vertical calibrado
-                unreached_north = [d for d in unreached if d.center[1] < 450]
-                unreached_south = [d for d in unreached if d.center[1] >= 450]
-
-                if "north" in configured_flanks and unreached_north and self._troop_inventory.get("goblins", 0) > 0:
-                    log.info("📍 --- FASE 2: Reposicionamiento Calibrado hacia Flanco Norte (%d objetivos pendientes) ---", len(unreached_north))
-                    self.survey_controller.reposition_and_recalibrate("norte", self.global_map)
-                    try:
-                        self._execute_single_zone_quota_deploy(
-                            zone_name="NORTE",
-                            deployed_drops_log=deployed_drops_log,
-                            skip_spells=False
-                        )
-                    finally:
-                        pass
-
-                if "south" in configured_flanks and unreached_south and self._troop_inventory.get("goblins", 0) > 0:
-                    log.info("📍 --- FASE 3: Reposicionamiento Calibrado hacia Flanco Sur (%d objetivos pendientes) ---", len(unreached_south))
-                    self.survey_controller.reposition_and_recalibrate("sur", self.global_map)
-                    try:
-                        self._execute_single_zone_quota_deploy(
-                            zone_name="SUR",
-                            deployed_drops_log=deployed_drops_log,
-                            skip_spells=False
-                        )
-                    finally:
-                        pass
-            else:
-                # Evaluar objetivos inalcanzables en los 4 cuadrantes
-                unreached_north = [d for d in unreached if d.center[1] < 450]
-                unreached_south = [d for d in unreached if d.center[1] >= 450]
-                unreached_east = [d for d in unreached if d.center[0] >= 1350]
-                unreached_west = [d for d in unreached if d.center[0] < 1100]
+            # Evaluar objetivos inalcanzables en los 4 cuadrantes
+            unreached_north = [d for d in unreached if d.center[1] < 450]
+            unreached_south = [d for d in unreached if d.center[1] >= 450]
+            unreached_east = [d for d in unreached if d.center[0] >= 1350]
+            unreached_west = [d for d in unreached if d.center[0] < 1100]
 
             # ── FASE 2: FLANCO NORTE ──────────────────────────────────────────
             if self._troop_inventory.get("goblins", 0) <= 0:
@@ -2307,25 +2460,19 @@ class DeploymentStrategy:
         # 5. Mover la cámara desde el Centro hacia el extremo inicial elegido
         current_side = "center"
         if enable_pan:
-            if hasattr(self, "survey_controller") and hasattr(self, "global_map"):
-                log.info("📷 Reposicionando y recalibrando cámara verticalmente para flanco %s...", chosen_side.upper())
-                cal_offset = self.survey_controller.reposition_and_recalibrate(chosen_side, self.global_map)
-                self._calibrated_camera_offset = cal_offset
-                current_side = chosen_side
+            if chosen_side == "norte":
+                log.info("📷 Moviendo cámara del Centro al Sector Norte (PAN_CENTER_TO_NORTH)...")
+                self.device.pan_camera(*PAN_CENTER_TO_NORTH, duration=0.9)
+                current_side = "norte"
             else:
-                if chosen_side == "norte":
-                    log.info("📷 Moviendo cámara del Centro al Sector Norte (PAN_CENTER_TO_NORTH)...")
-                    self.device.pan_camera(*PAN_CENTER_TO_NORTH, duration=0.9)
-                    current_side = "norte"
-                else:
-                    log.info("📷 Moviendo cámara del Centro al Sector Sur (PAN_CENTER_TO_SOUTH)...")
-                    self.device.pan_camera(*PAN_CENTER_TO_SOUTH, duration=0.9)
-                    current_side = "sur"
-                self.device.wait_camera_settled(timeout=2.5)
+                log.info("📷 Moviendo cámara del Centro al Sector Sur (PAN_CENTER_TO_SOUTH)...")
+                self.device.pan_camera(*PAN_CENTER_TO_SOUTH, duration=0.9)
+                current_side = "sur"
 
-            time.sleep(random.uniform(0.3, 0.5))
+            self.device.wait_camera_settled(timeout=2.5)
+            time.sleep(random.uniform(0.5, 0.7))
             self._ensure_goblins_selected()
-            time.sleep(0.3)
+            time.sleep(0.4)
 
         for r in range(1, sweep_rounds + 1):
             log.info("⚔️ Ejecutando Ronda de Barrido %d/%d (Flanco actual: %s)...", r, sweep_rounds, current_side.upper())
