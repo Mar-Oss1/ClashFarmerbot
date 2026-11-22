@@ -19,6 +19,7 @@ import numpy as np
 
 from core.logger import get_logger
 from core.config import PROJECT_ROOT, SETTINGS
+from vision.yolo_detector import Detection
 
 log = get_logger("wall_compartments")
 
@@ -942,6 +943,86 @@ def optimize_jumps(
         else:
             unscaled_wall_mask = np.zeros((h, w), dtype=np.uint8)
 
+    # 1.1 Guardia obligatoria: si la máscara de muros está vacía (0 px)
+    wall_pixel_count = int(np.count_nonzero(unscaled_wall_mask))
+    if wall_pixel_count == 0:
+        log.info("🧱 Máscara de muros vacía (0 px). Retornando resultado sin saltos de forma segura.")
+        t_elapsed = (time.perf_counter() - t_start) * 1000.0
+        return CompartmentAnalysisResult(
+            jumps=[],
+            jump_details=[],
+            initial_cost=0.0,
+            final_cost=0.0,
+            total_gain=0.0,
+            num_compartments=1,
+            comp_labels=np.zeros((h, w), dtype=np.int32),
+            wall_mask=unscaled_wall_mask,
+            edges=[],
+            target_assignments={},
+            execution_time_ms=t_elapsed,
+            debug_overlay=None,
+            graph={},
+            entry_comps=set(),
+            nearest_labels=np.zeros((h, w), dtype=np.int32),
+        )
+
+    # 1.2 Optimización por ROI (Bounding Box) si el lienzo es grande (>= 1600x1200)
+    roi_offset_x = 0
+    roi_offset_y = 0
+    if (w >= 1600 or h >= 1200) and wall_pixel_count > 0:
+        y_indices, x_indices = np.where(unscaled_wall_mask > 0)
+        roi_margin = 60
+        roi_x1 = max(0, int(np.min(x_indices)) - roi_margin)
+        roi_y1 = max(0, int(np.min(y_indices)) - roi_margin)
+        roi_x2 = min(w, int(np.max(x_indices)) + roi_margin)
+        roi_y2 = min(h, int(np.max(y_indices)) + roi_margin)
+
+        # Solo aplicar si reduce significativamente el área (> 20% de ahorro)
+        if (roi_x2 - roi_x1) * (roi_y2 - roi_y1) < 0.80 * w * h:
+            roi_offset_x = roi_x1
+            roi_offset_y = roi_y1
+            unscaled_wall_mask = unscaled_wall_mask[roi_y1:roi_y2, roi_x1:roi_x2]
+            h, w = unscaled_wall_mask.shape[:2]
+
+            # Trasladar drop points al espacio del ROI
+            if drop_points:
+                drop_points = [
+                    (dp[0] - roi_offset_x, dp[1] - roi_offset_y)
+                    for dp in drop_points
+                    if roi_x1 <= dp[0] <= roi_x2 and roi_y1 <= dp[1] <= roi_y2
+                ]
+
+            # Trasladar detecciones al espacio del ROI
+            if detections:
+                shifted_dets = []
+                for det in detections:
+                    if isinstance(det, dict):
+                        bx = det.get("bbox_xyxy") or det.get("bbox")
+                        c = det.get("center")
+                        cls_n = det.get("cls_name", "")
+                    else:
+                        bx = getattr(det, "bbox_xyxy", None)
+                        c = getattr(det, "center", None)
+                        cls_n = getattr(det, "cls_name", "")
+
+                    if bx is not None and c is not None:
+                        s_bx = (bx[0] - roi_offset_x, bx[1] - roi_offset_y, bx[2] - roi_offset_x, bx[3] - roi_offset_y)
+                        s_c = (c[0] - roi_offset_x, c[1] - roi_offset_y)
+                        if -60 <= s_c[0] <= w + 60 and -60 <= s_c[1] <= h + 60:
+                            if isinstance(det, dict):
+                                shifted_dets.append({"cls_name": cls_n, "bbox_xyxy": s_bx, "center": s_c})
+                            else:
+                                shifted_dets.append(Detection(cls_name=cls_n, confidence=getattr(det, "confidence", 1.0), bbox_xyxy=s_bx, center=s_c))
+                detections = shifted_dets
+
+            if deploy_dist_map is not None:
+                deploy_dist_map = deploy_dist_map[roi_y1:roi_y2, roi_x1:roi_x2]
+
+            if base_img is not None:
+                base_img = base_img[roi_y1:roi_y2, roi_x1:roi_x2]
+
+            log.info("✂️ ROI de muros activo en optimize_jumps: [%d:%d, %d:%d] (tamaño: %dx%d px)", roi_x1, roi_x2, roi_y1, roi_y2, w, h)
+
     # Preparar representaciones a escala de trabajo
     if scale > 1:
         sh, sw = int(h // scale), int(w // scale)
@@ -1402,7 +1483,13 @@ def optimize_jumps(
     total_gain = best_state.total_gain
     t_elapsed = (time.perf_counter() - t_start) * 1000.0
 
-    jumps_list = [(j.x, j.y, j.gain) for j in selected_jumps]
+    if roi_offset_x != 0 or roi_offset_y != 0:
+        jumps_list = [(j.x + roi_offset_x, j.y + roi_offset_y, j.gain) for j in selected_jumps]
+        for j in selected_jumps:
+            j.x += roi_offset_x
+            j.y += roi_offset_y
+    else:
+        jumps_list = [(j.x, j.y, j.gain) for j in selected_jumps]
 
     debug_overlay = None
     if generate_debug_overlay:
