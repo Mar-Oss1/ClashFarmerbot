@@ -331,20 +331,58 @@ class ResourceReader:
     def meets_attack_criteria(loot: dict[str, int] | None, criteria_override: dict | None = None) -> bool:
         if not loot:
             return False
+
         cfg = criteria_override or SETTINGS.get("loot_criteria", {})
-        min_gold = cfg.get("min_gold", 800000)
-        min_elixir = cfg.get("min_elixir", 800000)
-        min_dark = cfg.get("min_dark_elixir", 7000)
+        target_resource = cfg.get("target_resource", SETTINGS.get("loot_criteria", {}).get("target_resource", "all"))
+        if isinstance(target_resource, str):
+            target_resource = target_resource.strip().lower()
+        else:
+            target_resource = "all"
+
+        min_loot_dict = cfg.get("min_loot", {}) if isinstance(cfg.get("min_loot"), dict) else {}
+        min_gold = cfg.get("min_gold", min_loot_dict.get("gold", 800000))
+        min_elixir = cfg.get("min_elixir", min_loot_dict.get("elixir", 800000))
+        min_dark = cfg.get(
+            "min_dark_elixir",
+            cfg.get("min_dark", min_loot_dict.get("dark_elixir", min_loot_dict.get("dark", 7000)))
+        )
         req = cfg.get("conditions_required", 2)
-        conds = [
-            (loot.get("gold") or 0) >= min_gold,
-            (loot.get("elixir") or 0) >= min_elixir,
-            (loot.get("dark_elixir") or 0) >= min_dark,
-        ]
-        met = sum(conds)
-        decision = met >= req
-        log.info("⚖️ Condiciones cumplidas: %d/3 (req: %d) -> %s", met, req, "⚔️ ATACAR" if decision else "⏭️ SIGUIENTE")
-        return decision
+
+        gold_val = loot.get("gold") or 0
+        elixir_val = loot.get("elixir") or 0
+        dark_val = loot.get("dark_elixir") if loot.get("dark_elixir") is not None else (loot.get("dark") or 0)
+
+        if target_resource == "gold":
+            decision = gold_val >= min_gold
+            log.info(
+                "⚖️ Filtro individual (GOLD): %d >= %d -> %s",
+                gold_val, min_gold, "⚔️ ATACAR" if decision else "⏭️ SIGUIENTE"
+            )
+            return decision
+        elif target_resource == "elixir":
+            decision = elixir_val >= min_elixir
+            log.info(
+                "⚖️ Filtro individual (ELIXIR): %d >= %d -> %s",
+                elixir_val, min_elixir, "⚔️ ATACAR" if decision else "⏭️ SIGUIENTE"
+            )
+            return decision
+        elif target_resource in ("dark", "dark_elixir"):
+            decision = dark_val >= min_dark
+            log.info(
+                "⚖️ Filtro individual (DARK): %d >= %d -> %s",
+                dark_val, min_dark, "⚔️ ATACAR" if decision else "⏭️ SIGUIENTE"
+            )
+            return decision
+        else:
+            conds = [
+                gold_val >= min_gold,
+                elixir_val >= min_elixir,
+                dark_val >= min_dark,
+            ]
+            met = sum(conds)
+            decision = met >= req
+            log.info("⚖️ Condiciones cumplidas: %d/3 (req: %d) -> %s", met, req, "⚔️ ATACAR" if decision else "⏭️ SIGUIENTE")
+            return decision
 
     # =========================================================================
     # LECTURA DE TOOLTIP DE CAPACIDAD REAL DE RECURSOS (INGLÉS)

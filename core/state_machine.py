@@ -326,12 +326,17 @@ class ClashStateMachine:
             self.ledger.rss_current = own_rss
 
             # Evaluar trigger del 90% (y doble tanda secuencial si ambos superan umbral)
-            res_sequence = self.ledger.get_wall_upgrade_resources_sequence()
-            if res_sequence:
-                log.info("🧱 Disparador de mejora de muros activado para secuencia: %s", res_sequence)
-                res_results = self.wall_upgrader.upgrade_walls_sequence(res_sequence)
-                if any(res_results.values()):
-                    return
+            econ = SETTINGS.get("economy", {})
+            wall_upgrade_enabled = bool(econ.get("wall_upgrade_enabled", econ.get("enable_wall_upgrade", False)))
+            if wall_upgrade_enabled:
+                res_sequence = self.ledger.get_wall_upgrade_resources_sequence()
+                if res_sequence:
+                    log.info("🧱 Disparador de mejora de muros activado para secuencia: %s", res_sequence)
+                    res_results = self.wall_upgrader.upgrade_walls_sequence(res_sequence)
+                    if any(res_results.values()):
+                        return
+            else:
+                log.debug("🧱 Mejora de muros desactivada en configuración (wall_upgrade_enabled=False). Omitiendo.")
 
             if not self.army.can_start_battle(screen):
                 log.info("Campamentos no listos. Pausa de 30s...")

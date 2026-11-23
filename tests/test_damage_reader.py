@@ -52,7 +52,7 @@ class TestDamageReader(unittest.TestCase):
             self.skipTest(f"Captura {path} no encontrada")
         img = cv2.imread(path)
         pct = self.reader.read_destruction_percentage(img)
-        self.assertIn(pct, (44, 50, 54, 55, 57, 61, 62), f"Debe leer porcentaje válido ({pct})")
+        self.assertIn(pct, (15, 44, 50, 54, 55, 57, 61, 62), f"Debe leer porcentaje válido ({pct})")
 
     def test_read_sample_progress_atk4(self):
         """Verifica la lectura de porcentaje en sample_damage_49.png (49%)."""

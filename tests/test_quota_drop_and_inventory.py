@@ -390,6 +390,59 @@ class TestSmartConditionalPanning(unittest.TestCase):
         # No debe haber ningún swipe de paneo registrado en adb
         self.assertEqual(self.mock_dev.d.shell.call_count, 0)
 
+    def test_zero_center_targets_forces_north_and_south_pans(self):
+        """Verifica que si CENTRO devuelve 0 objetivos y goblins > 0, fuerza paneos a Norte y Sur."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.strat._troop_inventory["goblins"] = 96
+
+        mock_returns = [
+            (0, []),  # CENTRO devuelve 0 desplegados y 0 unreached
+            (6, []),  # NORTE encuentra y ataca
+            (6, []),  # SUR encuentra y ataca
+        ]
+
+        with patch.object(self.strat, "_execute_single_zone_quota_deploy", side_effect=mock_returns) as mock_exec, \
+             patch("attack.deployment_strategy.SETTINGS", {"attack": {"enable_camera_pan": True, "enable_full_cross_pan": False, "min_unreached_targets_for_pan": 1, "zone_attack_flanks": ["north", "south", "east", "west"]}}):
+            self.strat._deploy_by_structure_quotas(
+                detections=[],
+                screen_centered=screen,
+            )
+
+        # Se llamó CENTRO, luego forzó NORTE y luego forzó SUR (3 llamadas en total; Este y Oeste omitidos)
+        self.assertEqual(mock_exec.call_count, 3)
+        called_zones = [c[1]["zone_name"] for c in mock_exec.call_args_list]
+        self.assertEqual(called_zones, ["CENTRO", "NORTE", "SUR"])
+
+        # Verificar que se hicieron los swipes correspondientes a Norte y Sur con sus retornos recíprocos
+        shell_calls = [c[0][0] for c in self.mock_dev.d.shell.call_args_list]
+        self.assertTrue(any("1200 240 1200 820" in s for s in shell_calls), "Debe ejecutar swipe a Norte")
+        self.assertTrue(any("1200 820 1200 240" in s for s in shell_calls), "Debe ejecutar swipe recíproco al Centro")
+
+    def test_zero_center_targets_north_depletes_goblins_skips_south(self):
+        """Verifica que si CENTRO devuelve 0 objetivos pero NORTE agota los duendes, SUR se omite limpiamente."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.strat._troop_inventory["goblins"] = 12
+
+        def mock_deploy_depletes(zone_name, deployed_drops_log, **kwargs):
+            if zone_name == "CENTRO":
+                return 0, []
+            elif zone_name == "NORTE":
+                self.strat._troop_inventory["goblins"] = 0
+                return 12, []
+            return 0, []
+
+        with patch.object(self.strat, "_execute_single_zone_quota_deploy", side_effect=mock_deploy_depletes) as mock_exec, \
+             patch("attack.deployment_strategy.SETTINGS", {"attack": {"enable_camera_pan": True, "enable_full_cross_pan": False, "min_unreached_targets_for_pan": 1, "zone_attack_flanks": ["north", "south", "east", "west"]}}):
+            self.strat._deploy_by_structure_quotas(
+                detections=[],
+                screen_centered=screen,
+            )
+
+        # Se llamó CENTRO y NORTE; SUR se omitió porque el inventario de duendes quedó en 0
+        self.assertEqual(mock_exec.call_count, 2)
+        called_zones = [c[1]["zone_name"] for c in mock_exec.call_args_list]
+        self.assertEqual(called_zones, ["CENTRO", "NORTE"])
+
 
 class TestFlankSpellsAndHasteNearJumps(unittest.TestCase):
     """Suite de validación de saltos en flancos paneados y colocación de haste junto a saltos."""

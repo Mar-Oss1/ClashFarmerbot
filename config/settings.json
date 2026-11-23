@@ -9,18 +9,26 @@
     "learn_on_detect": true
   },
   "loot_criteria": {
+    "target_resource": "all",
+    "include_town_hall": true,
     "min_gold": 800000,
     "min_elixir": 800000,
     "min_dark_elixir": 7000,
+    "min_loot": {
+      "gold": 800000,
+      "elixir": 800000,
+      "dark": 7000
+    },
     "conditions_required": 2
   },
   "economy": {
-    "min_rss_to_spend": 21000000,
+    "wall_upgrade_enabled": true,
     "enable_wall_upgrade": true,
+    "min_rss_to_spend": 21000000,
     "wall_level_source": null,
     "wall_level_target": null,
     "wall_batch_size": 2,
-    "storage_upgrade_trigger_threshold": 0.90,
+    "storage_upgrade_trigger_threshold": 0.9,
     "storage_capacity_fallback": {
       "th_level": 18,
       "gold": 24000000,
@@ -29,7 +37,9 @@
     }
   },
   "attack": {
-    "attack_strategy": "sneaky_farming",
+    "target_resource": "all",
+    "include_town_hall": true,
+    "attack_strategy": "edrag_rush",
     "army_inventory": {
       "goblins": 96,
       "swb": 8,
@@ -88,7 +98,10 @@
     "wall_seg": {
       "morph_closing_enabled": true,
       "morph_kernel_length": 19,
-      "morph_angles": [36.0, 144.0]
+      "morph_angles": [
+        36.0,
+        144.0
+      ]
     },
     "adaptive_spells_by_demand": true,
     "allow_surrender": true,
@@ -213,13 +226,25 @@
     },
     "resource_tooltips": {
       "tap_coordinates": {
-        "gold": [0.050, 0.880],
-        "elixir": [0.115, 0.880],
-        "dark_elixir": [0.180, 0.880]
+        "gold": [
+          0.05,
+          0.88
+        ],
+        "elixir": [
+          0.115,
+          0.88
+        ],
+        "dark_elixir": [
+          0.18,
+          0.88
+        ]
       },
-      "outside_tap_coordinate": [0.50, 0.50],
+      "outside_tap_coordinate": [
+        0.5,
+        0.5
+      ],
       "open_delay_sec": 0.85,
-      "close_delay_sec": 0.40
+      "close_delay_sec": 0.4
     }
   },
   "loot": {

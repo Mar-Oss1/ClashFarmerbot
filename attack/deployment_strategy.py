@@ -22,9 +22,12 @@ from attack import jump_planner
 from attack.jump_planner import (
     find_wall_crossings,
     plan_flank_jump_crossings,
+    compute_canonical_diamond_drop,
 )
 from humanizer.behavior import HumanBehavior
 from core.logger import get_logger
+from typing import Optional
+
 
 log = get_logger("deployment")
 
@@ -158,72 +161,48 @@ CANONICAL_RX_GRASS = 955.0
 CANONICAL_RY_GRASS = 715.0
 
 
-def compute_canonical_diamond_drop(
-    building_center: tuple[float, float],
-    center_pt: tuple[float, float] = CANONICAL_CENTER,
-    rx_grass: float = CANONICAL_RX_GRASS,
-    ry_grass: float = CANONICAL_RY_GRASS,
-    safe_y_min: int = 138,
-    safe_y_max: int = 845,
-    safe_x_min: int = 120,
-    safe_x_max: int = 2280,
-) -> tuple[int, int]:
+def filter_detections_by_target_resource(
+    detections: list[Detection],
+    target_resource: str = "all",
+    include_town_hall: bool = True,
+) -> list[Detection]:
     """
-    Calcula el punto de drop exacto sobre el anillo de césped exterior legal (2-2.5 tiles fuera de la aldea):
-    1. Traza el rayo director u desde el centro de la aldea C pasando por el centro del edificio B.
-    2. Calcula la intersección analítica exacta con el rombo canónico exterior:
-       |x - Cx| / Rx + |y - Cy| / Ry = 1
-       t = 1.0 / (|ux| / Rx + |uy| / Ry)
-    3. Si la coordenada Y toca el HUD superior (y < safe_y_min) o las cartas inferiores (y > safe_y_max),
-       desliza el punto sobre el perímetro del rombo hacia los flancos seguros sin penetrar hacia el centro.
+    Filtra una lista de detecciones YOLO según el recurso objetivo ("all", "gold", "elixir", "dark"):
+    - 'all': conserva almacenes y recolectores de oro, elixir y oscuro.
+    - 'gold': conserva únicamente storage_gold y collector_gold.
+    - 'elixir': conserva únicamente storage_elixir y collector_elixir.
+    - 'dark' / 'dark_elixir': conserva únicamente storage_dark y collector_dark.
+    - include_town_hall (bool): si True, incluye town_hall junto con el recurso seleccionado.
+      Si False, excluye town_hall de la lista filtrada.
     """
-    import numpy as np
+    if not detections:
+        return []
 
-    cx, cy = center_pt
-    bx, by = building_center
-    dx = float(bx - cx)
-    dy = float(by - cy)
-    dist = float(np.hypot(dx, dy))
-
-    if dist < 1e-3:
-        ux, uy = 0.0, 1.0
+    norm_res = (target_resource or "all").strip().lower()
+    if norm_res in ("dark_elixir", "dark"):
+        allowed = {"storage_dark", "collector_dark"}
+    elif norm_res == "gold":
+        allowed = {"storage_gold", "collector_gold"}
+    elif norm_res == "elixir":
+        allowed = {"storage_elixir", "collector_elixir"}
     else:
-        ux, uy = dx / dist, dy / dist
+        allowed = {
+            "storage_gold", "storage_elixir", "storage_dark",
+            "collector_gold", "collector_elixir", "collector_dark",
+        }
 
-    # Intersección analítica del rayo con el rombo canónico
-    denom = (abs(ux) / rx_grass) + (abs(uy) / ry_grass)
-    t_intersec = 1.0 / max(denom, 1e-5)
+    if include_town_hall:
+        allowed.add("town_hall")
 
-    # Margen de seguridad calibrado (+32 px más afuera en el pasto legal para evitar cualquier saliente de muro)
-    margin = 32.0
-    drop_x = cx + (t_intersec + margin) * ux
-    drop_y = cy + (t_intersec + margin) * uy
+    filtered: list[Detection] = []
+    for d in detections:
+        cls_name = getattr(d, "cls_name", None)
+        if cls_name is None and isinstance(d, dict):
+            cls_name = d.get("cls_name", "")
+        if cls_name in allowed:
+            filtered.append(d)
 
-    # Si el punto cae sobre el HUD superior (y < safe_y_min), proyectar sobre la arista del rombo a safe_y_min
-    if drop_y < safe_y_min:
-        target_y = float(safe_y_min)
-        # Despejar X de la ecuación del rombo: |x - cx| = Rx * (1 - |target_y - cy| / Ry)
-        rem_y = abs(target_y - cy) / ry_grass
-        span_x = rx_grass * max(0.0, 1.0 - rem_y)
-        # Mantener el signo lateral respecto a dx
-        sign_x = 1.0 if dx >= 0 else -1.0
-        drop_x = cx + sign_x * (span_x + margin)
-        drop_y = target_y
-
-    # Si el punto cae sobre las cartas de tropa (y > safe_y_max), proyectar sobre la arista a safe_y_max
-    elif drop_y > safe_y_max:
-        target_y = float(safe_y_max)
-        rem_y = abs(target_y - cy) / ry_grass
-        span_x = rx_grass * max(0.0, 1.0 - rem_y)
-        sign_x = 1.0 if dx >= 0 else -1.0
-        drop_x = cx + sign_x * (span_x + margin)
-        drop_y = target_y
-
-    # Clamping estricto de pantalla
-    final_x = int(np.clip(drop_x, safe_x_min, safe_x_max))
-    final_y = int(np.clip(drop_y, safe_y_min, safe_y_max))
-    return final_x, final_y
-
+    return filtered
 
 
 def compute_corridor_drop_geometry(
@@ -701,7 +680,26 @@ class DeploymentStrategy:
         self._heroes_deployed_in_battle: bool = False
         self._battle_slots: BattleBarSlots | None = None
         self._troop_inventory: dict[str, int] = {}
+        self.target_resource: str = SETTINGS.get("attack", {}).get(
+            "target_resource",
+            SETTINGS.get("loot_criteria", {}).get("target_resource", "all")
+        )
+        self.include_town_hall: bool = bool(SETTINGS.get("attack", {}).get(
+            "include_town_hall",
+            SETTINGS.get("loot_criteria", {}).get("include_town_hall", True)
+        ))
         self._reset_battle_inventory()
+
+    def filter_detections_by_target_resource(
+        self,
+        detections: list[Detection],
+        target_resource: Optional[str] = None,
+        include_town_hall: Optional[bool] = None,
+    ) -> list[Detection]:
+        """Filtra detecciones aplicando el recurso objetivo e inclusión de Town Hall."""
+        res = target_resource if target_resource is not None else self.target_resource
+        th = include_town_hall if include_town_hall is not None else self.include_town_hall
+        return filter_detections_by_target_resource(detections, target_resource=res, include_town_hall=th)
 
     def _reset_battle_inventory(self) -> dict[str, int]:
         """Inicializa o reinicia el inventario de tropas y hechizos para la batalla actual desde SETTINGS."""
@@ -971,6 +969,8 @@ class DeploymentStrategy:
         screen=None,
         precomputed_detections: list[Detection] | None = None,
         drop_points: list[tuple[int, int]] | None = None,
+        target_resource: Optional[str] = None,
+        include_town_hall: Optional[bool] = None,
     ):
         """
         Despliega estratégicamente los Hechizos de Salto con la cámara
@@ -997,6 +997,11 @@ class DeploymentStrategy:
                     detections = detector.detect(s)
 
             if detections:
+                detections = self.filter_detections_by_target_resource(
+                    detections, target_resource=target_resource, include_town_hall=include_town_hall
+                )
+
+            if detections:
                 storage_confs = [
                     d.confidence for d in detections
                     if d.cls_name in {"storage_gold", "storage_elixir", "storage_dark"}
@@ -1016,7 +1021,6 @@ class DeploymentStrategy:
                     )
 
                 if drop_points is None and detections:
-                    from attack.jump_planner import compute_canonical_diamond_drop
                     loot_targets = [
                         d for d in detections
                         if getattr(d, "cls_name", "").startswith("storage") or getattr(d, "cls_name", "") == "town_hall"
@@ -1350,6 +1354,7 @@ class DeploymentStrategy:
 
         # Sondeo de la retícula roja de exclusión usando ÚNICAMENTE detecciones centrales
         green_hull = self._detect_red_exclusion_boundary(detections=center_detections)
+        center_detections = self.filter_detections_by_target_resource(center_detections)
 
         # Paneos y costura milimétrica si enable_camera_pan está activo
         frame_south = None
@@ -1403,6 +1408,7 @@ class DeploymentStrategy:
                 if detector and detector.is_ready():
                     raw_pan = detector.detect(pan_img)
                     valid_pan = _filter_hud_dets(raw_pan, pan_img.shape[0], pan_img.shape[1])
+                    valid_pan = self.filter_detections_by_target_resource(valid_pan)
                     for d_pan in valid_pan:
                         gcx = int(d_pan.center[0] + dx)
                         gcy = int(d_pan.center[1] + dy)
@@ -1503,6 +1509,8 @@ class DeploymentStrategy:
         w, h = screen_size
         if not deployed_jumps:
             return False
+
+        detections = self.filter_detections_by_target_resource(detections)
 
         all_points = np.array([d.center for d in detections], dtype=np.float32) if detections else np.array([])
         if len(all_points) >= 3:
@@ -1892,6 +1900,7 @@ class DeploymentStrategy:
             return 0, []
 
         raw_dets = precomputed_detections if precomputed_detections is not None else detector.detect(screen)
+        raw_dets = self.filter_detections_by_target_resource(raw_dets)
         hud_mask = get_battle_hud_mask(h, w)
 
         # Filtrar detecciones válidas en área activa
@@ -2211,6 +2220,8 @@ class DeploymentStrategy:
         self._used_jump_points.clear()
         self._heroes_deployed_in_battle = False
         self._reset_battle_inventory()
+        if detections:
+            detections = self.filter_detections_by_target_resource(detections)
         log.info("🚀 Iniciando Pipeline de Ataque por Zonas Autónomas...")
         log.info("📦 Inventario inicial: %s", self._troop_inventory)
 
@@ -2231,7 +2242,15 @@ class DeploymentStrategy:
         min_unreached = int(SETTINGS.get("attack", {}).get("min_unreached_targets_for_pan", 1))
         configured_flanks = [f.lower() for f in SETTINGS.get("attack", {}).get("zone_attack_flanks", ["north", "south", "east", "west"])]
 
-        should_pan = enable_pan and (enable_full_cross_pan or len(unreached) >= min_unreached)
+        forced_ns_pan = bool(
+            enable_pan
+            and deployed_center == 0
+            and self._troop_inventory.get("goblins", 0) > 0
+        )
+        if forced_ns_pan:
+            log.info("⚠️ [CENTRO] devolvió 0 objetivos con %d duendes en inventario. Forzando paneos exploratorios a Norte y Sur.", self._troop_inventory.get("goblins", 0))
+
+        should_pan = enable_pan and (enable_full_cross_pan or len(unreached) >= min_unreached or forced_ns_pan)
 
         if should_pan:
             # Evaluar objetivos inalcanzables en los 4 cuadrantes
@@ -2243,8 +2262,13 @@ class DeploymentStrategy:
             # ── FASE 2: FLANCO NORTE ──────────────────────────────────────────
             if self._troop_inventory.get("goblins", 0) <= 0:
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
-            elif "north" in configured_flanks and (enable_full_cross_pan or unreached_north):
-                desc_north = f"{len(unreached_north)} objetivos pendientes" if unreached_north else "Barrido Completo 4 Cuadrantes"
+            elif ("north" in configured_flanks and (enable_full_cross_pan or unreached_north)) or forced_ns_pan:
+                if unreached_north:
+                    desc_north = f"{len(unreached_north)} objetivos pendientes"
+                elif forced_ns_pan:
+                    desc_north = "Forzado por Centro Vacío"
+                else:
+                    desc_north = "Barrido Completo 4 Cuadrantes"
                 log.info("📍 --- FASE 2: Paneo hacia Flanco Norte (%s) ---", desc_north)
                 # Paneo hacia Flanco Norte
                 self._pan_flank("north")
@@ -2264,8 +2288,13 @@ class DeploymentStrategy:
             # ── FASE 3: FLANCO SUR ───────────────────────────────────────────
             if self._troop_inventory.get("goblins", 0) <= 0:
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
-            elif "south" in configured_flanks and (enable_full_cross_pan or unreached_south):
-                desc_south = f"{len(unreached_south)} objetivos pendientes" if unreached_south else "Barrido Completo 4 Cuadrantes"
+            elif ("south" in configured_flanks and (enable_full_cross_pan or unreached_south)) or forced_ns_pan:
+                if unreached_south:
+                    desc_south = f"{len(unreached_south)} objetivos pendientes"
+                elif forced_ns_pan:
+                    desc_south = "Forzado por Centro Vacío"
+                else:
+                    desc_south = "Barrido Completo 4 Cuadrantes"
                 log.info("📍 --- FASE 3: Paneo hacia Flanco Sur (%s) ---", desc_south)
                 self._pan_flank("south")
                 self._wait_after_pan(fallback_sec=0.50)
