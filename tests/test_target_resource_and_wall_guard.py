@@ -23,12 +23,14 @@ from attack.deployment_strategy import (
 class TestWallUpgradeGuard(unittest.TestCase):
     """Verifica que wall_upgrade_enabled sea respetado antes de invocar wall_upgrader."""
 
-    def test_settings_json_has_wall_upgrade_enabled_false(self):
-        """Verifica que config/settings.json tenga wall_upgrade_enabled: False en economy."""
+    def test_settings_json_wall_upgrade_enabled_default(self):
+        """Verifica que config/settings.json tenga wall_upgrade_enabled consistente con el default del repo (True)."""
         fresh_settings = load_settings()
         econ = fresh_settings.get("economy", {})
         self.assertIn("wall_upgrade_enabled", econ)
-        self.assertFalse(econ["wall_upgrade_enabled"])
+        self.assertIsInstance(econ["wall_upgrade_enabled"], bool)
+        self.assertTrue(econ["wall_upgrade_enabled"])
+        self.assertEqual(econ.get("enable_wall_upgrade"), econ["wall_upgrade_enabled"])
 
     def test_state_machine_skips_wall_upgrader_when_disabled(self):
         """Cuando wall_upgrade_enabled es False, state_machine no invoca wall_upgrader."""

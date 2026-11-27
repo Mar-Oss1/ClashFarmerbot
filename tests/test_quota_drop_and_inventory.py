@@ -443,6 +443,130 @@ class TestSmartConditionalPanning(unittest.TestCase):
         called_zones = [c[1]["zone_name"] for c in mock_exec.call_args_list]
         self.assertEqual(called_zones, ["CENTRO", "NORTE"])
 
+    def test_zero_center_targets_after_target_resource_filter_forces_ns_pan(self):
+        """Si CENTRO queda sin objetivos válidos tras filtrar por target_resource y hay duendes, fuerza Norte y Sur."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.mock_dev.screenshot.return_value = screen
+        self.strat.target_resource = "dark"
+        self.strat.include_town_hall = False
+
+        # En centro solo hay oro (filtrado a [] bajo target_resource='dark')
+        gold_only_center = [
+            Detection(cls_name="storage_gold", confidence=0.95, bbox_xyxy=(1100, 450, 1180, 530), center=(1140, 490)),
+            Detection(cls_name="collector_gold", confidence=0.90, bbox_xyxy=(950, 400, 1000, 450), center=(975, 425)),
+        ]
+
+        dark_north = Detection(cls_name="storage_dark", confidence=0.92, bbox_xyxy=(1150, 720, 1220, 780), center=(1185, 750))
+        dark_south = Detection(cls_name="collector_dark", confidence=0.88, bbox_xyxy=(1180, 270, 1240, 330), center=(1210, 300))
+
+        mock_det = MagicMock()
+        mock_det.is_ready.return_value = True
+        # Llamadas frescas para NORTE y SUR
+        mock_det.detect.side_effect = [[dark_north], [dark_south]]
+
+        with patch("attack.deployment_strategy.get_detector", return_value=mock_det), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch.object(self.strat, "_ensure_super_wall_breaker_selected", return_value=False), \
+             patch.object(self.strat, "_ensure_spell_selected", return_value=False), \
+             patch.object(self.strat, "_deploy_heroes_spearhead"), \
+             patch("attack.deployment_strategy.SETTINGS", {
+                 "attack": {
+                     "boundary_detection_mode": "canonical_diamond",
+                     "enable_camera_pan": True,
+                     "enable_full_cross_pan": False,
+                     "min_unreached_targets_for_pan": 1,
+                     "zone_attack_flanks": ["east", "west"],  # Incluso sin north/south en flanks
+                     "use_super_wall_breakers": False,
+                     "use_heroes": False,
+                     "haste_per_breach": 0,
+                 }
+             }), \
+             patch("time.sleep"):
+            with patch.object(self.strat, "_execute_single_zone_quota_deploy", wraps=self.strat._execute_single_zone_quota_deploy) as spy_exec:
+                ok = self.strat._deploy_by_structure_quotas(
+                    detections=gold_only_center,
+                    screen_centered=screen,
+                )
+
+        self.assertTrue(ok)
+        called_zones = [c[1]["zone_name"] for c in spy_exec.call_args_list]
+        self.assertEqual(called_zones, ["CENTRO", "NORTE", "SUR"])
+        # Verificamos que en Norte/Sur se desplegaron duendes tras re-escanear
+        self.assertLess(self.strat._troop_inventory["goblins"], 96)
+
+
+class TestTapSeparationAndLightHumanization(unittest.TestCase):
+    """Verifica separación mínima entre puntos consecutivos y jitter acotado a zona legal."""
+
+    def setUp(self):
+        self.mock_dev = MagicMock()
+        self.mock_dev.width = 2400
+        self.mock_dev.height = 1080
+        self.mock_dev.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.mock_army = MagicMock()
+        self.mock_army.find_goblins_in_battle_bar.return_value = (420, 960)
+        self.strat = DeploymentStrategy(self.mock_dev, MagicMock(), self.mock_army)
+
+    def test_consecutive_structure_drops_and_burst_taps_are_separated_within_safe_bounds(self):
+        """Dos estructuras proyectadas al mismo punto reciben drops separados y ráfagas sin clics encimados."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        targets = [
+            Detection(cls_name="collector_gold", confidence=0.92, bbox_xyxy=(1160, 260, 1210, 310), center=(1185, 285)),
+            Detection(cls_name="collector_elixir", confidence=0.91, bbox_xyxy=(1190, 265, 1240, 315), center=(1215, 290)),
+            Detection(cls_name="collector_dark", confidence=0.90, bbox_xyxy=(1175, 270, 1225, 320), center=(1200, 295)),
+        ]
+        # Contorno rojo pequeño en el centro y verde amplio para permitir separación legal
+        red_contour = np.array([[1000, 350], [1400, 350], [1400, 700], [1000, 700]], dtype=np.int32)
+        green_contour = np.array([[600, 180], [1800, 180], [1800, 820], [600, 820]], dtype=np.int32)
+        deployed_log = []
+
+        # Forzar que _get_drop_point_on_contour devuelva exactamente el mismo punto base para los 3
+        with patch.object(self.strat, "_get_drop_point_on_contour", return_value=(1200, 220)), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch("attack.deployment_strategy.SETTINGS", {
+                 "attack": {
+                     "use_super_wall_breakers": False,
+                     "use_heroes": False,
+                     "haste_per_breach": 0,
+                     "min_drop_separation_px": 20.0,
+                     "min_burst_tap_separation_px": 5.0,
+                 }
+             }), \
+             patch("time.sleep"):
+            total_deployed, _ = self.strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=deployed_log,
+                skip_spells=True,
+                precomputed_screen=screen,
+                precomputed_detections=targets,
+                precomputed_green=green_contour,
+                precomputed_red=red_contour,
+            )
+
+        self.assertEqual(total_deployed, 6)
+        self.assertEqual(len(deployed_log), 3)
+
+        # Verificar separación mínima entre drops base de estructuras distintas
+        drops = [entry["drop"] for entry in deployed_log]
+        for i in range(len(drops)):
+            for j in range(i + 1, len(drops)):
+                dist = float(np.hypot(drops[i][0] - drops[j][0], drops[i][1] - drops[j][1]))
+                self.assertGreaterEqual(dist, 19.0, f"Drops {drops[i]} y {drops[j]} quedaron demasiado cerca ({dist:.1f}px)")
+
+        # Verificar que todos los clics están en límites seguros, fuera de zona roja y sin encimarse consecutivamente
+        clicks = [c[0] for c in self.mock_dev.d.click.call_args_list]
+        self.assertEqual(len(clicks), 6)
+        for idx, (cx, cy) in enumerate(clicks):
+            self.assertGreaterEqual(cx, self.strat._SAFE_X_MIN)
+            self.assertLessEqual(cx, self.strat._SAFE_X_MAX)
+            self.assertGreaterEqual(cy, self.strat._SAFE_Y_MIN)
+            self.assertLessEqual(cy, self.strat._SAFE_Y_MAX)
+            self.assertLessEqual(cv2.pointPolygonTest(red_contour, (float(cx), float(cy)), True), 0.0)
+            if idx > 0:
+                px, py = clicks[idx - 1]
+                consec_dist = float(np.hypot(cx - px, cy - py))
+                self.assertGreaterEqual(consec_dist, 4.0, f"Clics consecutivos encimados: {(px, py)} -> {(cx, cy)}")
+
 
 class TestFlankSpellsAndHasteNearJumps(unittest.TestCase):
     """Suite de validación de saltos en flancos paneados y colocación de haste junto a saltos."""

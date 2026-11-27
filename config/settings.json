@@ -39,7 +39,7 @@
   "attack": {
     "target_resource": "all",
     "include_town_hall": true,
-    "attack_strategy": "edrag_rush",
+    "attack_strategy": "sneaky_farming",
     "army_inventory": {
       "goblins": 96,
       "swb": 8,
@@ -56,6 +56,8 @@
       "rage_opening_count": 2,
       "rage_core_delay_sec": 10.0,
       "hero_ability_delay_sec": 2.0,
+      "funnel_wait_sec": 2.5,
+      "default_edge": "NO",
       "target_destruction_percent": 70,
       "max_battle_duration_sec": 150,
       "damage_stagnation_timeout_sec": 5.0,

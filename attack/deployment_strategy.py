@@ -902,18 +902,25 @@ class DeploymentStrategy:
 
         log.info("👑 Iniciando Despliegue de Héroes de Vanguardia (%d héroes detectados)...", len(heroes))
         deployed_heroes = []
+        safe_bounds = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
+        hero_drop_history: list[tuple[int, int]] = []
 
-        # 1. Despliegue de cada héroe en el punto de drop
+        # 1. Despliegue de cada héroe en el punto de drop con separación mínima y jitter leve
         for hero_id, slot_pos in heroes.items():
             log.info("  🛡️ Seleccionando héroe %s en %s...", hero_id.upper(), slot_pos)
             self.device.tap(*slot_pos)
-            time.sleep(0.12)
-            hx, hy = HumanBehavior.jitter_point(drop_x, drop_y, max_offset=6)
-            hx = int(np.clip(hx, self._SAFE_X_MIN, self._SAFE_X_MAX))
-            hy = int(np.clip(hy, safe_y_min, safe_y_max))
+            HumanBehavior.sleep_jittered(0.12, spread=0.20)
+            hx, hy = HumanBehavior.enforce_min_separation(
+                (drop_x, drop_y),
+                previous_points=hero_drop_history,
+                min_dist_px=6.0,
+                bounds=safe_bounds,
+                jitter_px=5,
+            )
             self._raw_click(hx, hy)
+            hero_drop_history.append((hx, hy))
             deployed_heroes.append((hero_id, slot_pos))
-            time.sleep(0.15)
+            HumanBehavior.sleep_jittered(0.15, spread=0.20)
 
         self._heroes_deployed_in_battle = True
 
@@ -921,11 +928,11 @@ class DeploymentStrategy:
         instant_abilities = SETTINGS.get("attack", {}).get("instant_hero_abilities", True)
         if instant_abilities and deployed_heroes:
             log.info("⚡ Activando habilidades especiales de todos los héroes al unísono...")
-            time.sleep(0.20)
+            HumanBehavior.sleep_jittered(0.20, spread=0.15)
             for hero_id, slot_pos in deployed_heroes:
                 log.info("  💥 Activando habilidad de %s en %s!", hero_id.upper(), slot_pos)
                 self.device.tap(*slot_pos)
-                time.sleep(0.10)
+                HumanBehavior.sleep_jittered(0.10, spread=0.20)
 
         # Re-selección obligatoria de duendes furtivos
         self._ensure_goblins_selected()
@@ -1302,9 +1309,9 @@ class DeploymentStrategy:
         if not getattr(self.device, "is_mock", False) and hasattr(self.device, "wait_camera_settled"):
             settled = self.device.wait_camera_settled(timeout=1.2, max_shift=0.8, max_diff=25.0, need=2)
             if not settled:
-                time.sleep(0.35)
+                HumanBehavior.sleep_jittered(0.35, spread=0.15)
         else:
-            time.sleep(fallback_sec)
+            HumanBehavior.sleep_jittered(fallback_sec, spread=0.15)
 
     def _survey_and_analyze_village(self) -> tuple[any, list[Detection], any]:
         """
@@ -2011,6 +2018,18 @@ class DeploymentStrategy:
             else:
                 self._deploy_flank_spells(screen, zone_name, reachable_targets, green_contour, safe_y_min, safe_y_max)
 
+        safe_bounds = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
+
+        def _is_legal_drop(px: int, py: int) -> bool:
+            if not (0 <= py < h and 0 <= px < w):
+                return False
+            if hud_mask[py, px] > 0:
+                return False
+            if red_contour is not None and len(red_contour) >= 3:
+                if cv2.pointPolygonTest(red_contour, (float(px), float(py)), True) > 0.0:
+                    return False
+            return True
+
         # 5.5. Despliegue de Súper Rompemuros para detonar Capa 1 exterior
         t_last_swb = None
         use_swb = SETTINGS.get("attack", {}).get("use_super_wall_breakers", True)
@@ -2057,6 +2076,7 @@ class DeploymentStrategy:
                         break
 
             if swb_drop_points and self._ensure_super_wall_breaker_selected():
+                swb_tap_history: list[tuple[int, int]] = []
                 for swb_dx, swb_dy, target_d in swb_drop_points:
                     if self._troop_inventory.get("swb", 0) <= 0:
                         break
@@ -2066,14 +2086,20 @@ class DeploymentStrategy:
                         zone_name, count_to_deploy, swb_dx, swb_dy, target_d.cls_name, self._troop_inventory.get("swb", 0) - count_to_deploy
                     )
                     for _ in range(count_to_deploy):
-                        jx, jy = HumanBehavior.jitter_point(swb_dx, swb_dy, max_offset=4)
-                        jx = int(np.clip(jx, self._SAFE_X_MIN, self._SAFE_X_MAX))
-                        jy = int(np.clip(jy, safe_y_min, safe_y_max))
+                        jx, jy = HumanBehavior.enforce_min_separation(
+                            (swb_dx, swb_dy),
+                            previous_points=swb_tap_history[-3:],
+                            min_dist_px=6.0,
+                            bounds=safe_bounds,
+                            jitter_px=4,
+                            validator=_is_legal_drop,
+                        )
                         self._raw_click(jx, jy)
+                        swb_tap_history.append((jx, jy))
                         self._troop_inventory["swb"] -= 1
                         self._opened_breaches.add((swb_dx, swb_dy))
-                        time.sleep(swb_delay)
-                    time.sleep(random.uniform(0.08, 0.14))
+                        HumanBehavior.sleep_jittered(swb_delay, spread=0.15)
+                    HumanBehavior.sleep_jittered(0.11, spread=0.25)
                 t_last_swb = time.monotonic()
 
         # 5.6. Despliegue de Héroes de Vanguardia (Cualquier combinación de héroes activos) con Habilidades Simultáneas
@@ -2098,6 +2124,7 @@ class DeploymentStrategy:
                 haste_targets = reachable_targets[:1]
 
             active_jumps = getattr(self, "_used_jump_points", [])
+            haste_tap_history: list[tuple[int, int]] = []
             for h_target, (h_dx, h_dy) in haste_targets[:2]:
                 if self._troop_inventory.get("haste", 0) <= 0:
                     break
@@ -2123,13 +2150,18 @@ class DeploymentStrategy:
                             zone_name, count_haste, h_target.cls_name, mid_hx, mid_hy, self._troop_inventory.get("haste", 0) - count_haste
                         )
                         for _ in range(count_haste):
-                            jx, jy = HumanBehavior.jitter_point(mid_hx, mid_hy, max_offset=4)
-                            jx = int(np.clip(jx, self._SAFE_X_MIN, self._SAFE_X_MAX))
-                            jy = int(np.clip(jy, safe_y_min, safe_y_max))
+                            jx, jy = HumanBehavior.enforce_min_separation(
+                                (mid_hx, mid_hy),
+                                previous_points=haste_tap_history[-3:],
+                                min_dist_px=8.0,
+                                bounds=safe_bounds,
+                                jitter_px=4,
+                            )
                             self._raw_click(jx, jy)
+                            haste_tap_history.append((jx, jy))
                             self._troop_inventory["haste"] -= 1
-                            time.sleep(0.12)
-                        time.sleep(0.12)
+                            HumanBehavior.sleep_jittered(0.12, spread=0.20)
+                        HumanBehavior.sleep_jittered(0.12, spread=0.20)
                     else:
                         break
 
@@ -2166,10 +2198,26 @@ class DeploymentStrategy:
         # Ordenar alcanzables priorizando vías abiertas y luego por botín
         reachable_targets.sort(key=target_openness_rank)
 
-        for d, (drop_x, drop_y) in reachable_targets:
+        min_drop_sep = float(SETTINGS.get("attack", {}).get("min_drop_separation_px", 18.0))
+        min_burst_sep = float(SETTINGS.get("attack", {}).get("min_burst_tap_separation_px", 5.0))
+        zone_drop_history: list[tuple[int, int]] = []
+        burst_tap_history: list[tuple[int, int]] = []
+
+        for d, (raw_drop_x, raw_drop_y) in reachable_targets:
             if self._troop_inventory.get("goblins", 0) <= 0:
                 log.info("🛑 [%s] Inventario de duendes agotado (0 restantes). Finalizando despliegue de duendes.", zone_name)
                 break
+
+            drop_x, drop_y = HumanBehavior.enforce_min_separation(
+                (raw_drop_x, raw_drop_y),
+                previous_points=zone_drop_history,
+                min_dist_px=min_drop_sep,
+                bounds=safe_bounds,
+                jitter_px=3,
+                validator=_is_legal_drop,
+            )
+            zone_drop_history.append((drop_x, drop_y))
+
             desired_quota = self._GOBLIN_QUOTA.get(d.cls_name, 2)
             quota = min(desired_quota, self._troop_inventory.get("goblins", 0))
             rem_after = self._troop_inventory.get("goblins", 0) - quota
@@ -2179,10 +2227,16 @@ class DeploymentStrategy:
             )
 
             for idx_q in range(quota):
-                jx, jy = HumanBehavior.jitter_point(drop_x, drop_y, max_offset=4)
-                jx = int(np.clip(jx, self._SAFE_X_MIN, self._SAFE_X_MAX))
-                jy = int(np.clip(jy, safe_y_min, safe_y_max))
+                jx, jy = HumanBehavior.enforce_min_separation(
+                    (drop_x, drop_y),
+                    previous_points=burst_tap_history[-3:],
+                    min_dist_px=min_burst_sep,
+                    bounds=safe_bounds,
+                    jitter_px=5,
+                    validator=_is_legal_drop,
+                )
                 self._raw_click(jx, jy)
+                burst_tap_history.append((jx, jy))
                 self._troop_inventory["goblins"] -= 1
                 total_deployed += 1
                 if idx_q < quota - 1 and not getattr(self.device, "is_mock", False):
@@ -2195,9 +2249,13 @@ class DeploymentStrategy:
                 "drop": (drop_x, drop_y),
                 "quota": quota
             })
-            time.sleep(random.uniform(0.04, 0.08))
+            HumanBehavior.sleep_jittered(0.06, spread=0.33, min_sec=0.04)
 
         return total_deployed, unreached_targets
+
+    def _has_useful_troops_for_flank(self) -> bool:
+        """Indica si aún quedan tropas desplegables útiles (duendes) para explorar flancos."""
+        return self._troop_inventory.get("goblins", 0) > 0
 
     def _deploy_by_structure_quotas(
         self,
@@ -2222,7 +2280,7 @@ class DeploymentStrategy:
         self._reset_battle_inventory()
         if detections:
             detections = self.filter_detections_by_target_resource(detections)
-        log.info("🚀 Iniciando Pipeline de Ataque por Zonas Autónomas...")
+        log.info("🚀 Iniciando Pipeline de Ataque por Zonas Autónomas (target_resource=%s)...", self.target_resource)
         log.info("📦 Inventario inicial: %s", self._troop_inventory)
 
         # ── FASE 1: VISTA CENTRAL ─────────────────────────────────────────────
@@ -2245,10 +2303,14 @@ class DeploymentStrategy:
         forced_ns_pan = bool(
             enable_pan
             and deployed_center == 0
-            and self._troop_inventory.get("goblins", 0) > 0
+            and self._has_useful_troops_for_flank()
         )
         if forced_ns_pan:
-            log.info("⚠️ [CENTRO] devolvió 0 objetivos con %d duendes en inventario. Forzando paneos exploratorios a Norte y Sur.", self._troop_inventory.get("goblins", 0))
+            log.info(
+                "⚠️ [CENTRO] devolvió 0 objetivos válidos bajo target_resource='%s' con inventario útil %s. Forzando paneos y escaneo a Norte y Sur.",
+                self.target_resource,
+                self._troop_inventory,
+            )
 
         should_pan = enable_pan and (enable_full_cross_pan or len(unreached) >= min_unreached or forced_ns_pan)
 
@@ -2260,7 +2322,7 @@ class DeploymentStrategy:
             unreached_west = [d for d in unreached if d.center[0] < 1100]
 
             # ── FASE 2: FLANCO NORTE ──────────────────────────────────────────
-            if self._troop_inventory.get("goblins", 0) <= 0:
+            if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
             elif ("north" in configured_flanks and (enable_full_cross_pan or unreached_north)) or forced_ns_pan:
                 if unreached_north:
@@ -2283,10 +2345,10 @@ class DeploymentStrategy:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Norte al Centro...")
                     self._pan_flank("north", reverse=True)
-                    time.sleep(0.50)
+                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
 
             # ── FASE 3: FLANCO SUR ───────────────────────────────────────────
-            if self._troop_inventory.get("goblins", 0) <= 0:
+            if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
             elif ("south" in configured_flanks and (enable_full_cross_pan or unreached_south)) or forced_ns_pan:
                 if unreached_south:
@@ -2308,14 +2370,14 @@ class DeploymentStrategy:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Sur al Centro...")
                     self._pan_flank("south", reverse=True)
-                    time.sleep(0.50)
+                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
 
             if SETTINGS.get("attack", {}).get("recenter_zoom_between_axes", False):
                 self.device.zoom_out()
                 self._wait_after_pan(fallback_sec=0.50)
 
             # ── FASE 4: FLANCO ESTE ──────────────────────────────────────────
-            if self._troop_inventory.get("goblins", 0) <= 0:
+            if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
             elif "east" in configured_flanks and (enable_full_cross_pan or unreached_east):
                 desc_east = f"{len(unreached_east)} objetivos pendientes" if unreached_east else "Barrido Completo 4 Cuadrantes"
@@ -2332,10 +2394,10 @@ class DeploymentStrategy:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Este al Centro...")
                     self._pan_flank("east", reverse=True)
-                    time.sleep(0.50)
+                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
 
             # ── FASE 5: FLANCO OESTE ─────────────────────────────────────────
-            if self._troop_inventory.get("goblins", 0) <= 0:
+            if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
             elif "west" in configured_flanks and (enable_full_cross_pan or unreached_west):
                 desc_west = f"{len(unreached_west)} objetivos pendientes" if unreached_west else "Barrido Completo 4 Cuadrantes"
@@ -2352,7 +2414,7 @@ class DeploymentStrategy:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Oeste al Centro...")
                     self._pan_flank("west", reverse=True)
-                    time.sleep(0.50)
+                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
 
         # ── FASE FINAL: AUDITORÍA VISUAL ─────────────────────────────────────
         try:
