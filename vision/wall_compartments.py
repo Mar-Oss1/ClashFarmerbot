@@ -129,7 +129,7 @@ def build_clean_wall_canvas(
         return np.zeros((1, 1), dtype=np.uint8)
 
     h, w = img.shape[:2]
-    hud_mask = get_battle_hud_mask(h, w)
+    hud_mask = get_battle_hud_mask(h, w, include_drop_safe_strip=False)
 
     # 2. Convertir a Lab y calcular gradiente en canales L y b
     if len(img.shape) == 3:
@@ -735,10 +735,18 @@ def sample_jump_candidates(
 
     pts_grid: list[tuple[int, int]] = []
     step_grid = max(25, step)
-    sub = wall_mask[::step_grid, ::step_grid]
-    gy, gx = np.where(sub > 0)
-    for py, px in zip(gy * step_grid, gx * step_grid):
-        pts_grid.append((int(px), int(py)))
+    wm2 = wall_mask[:, :, 0] if wall_mask.ndim == 3 else wall_mask
+    gh, gw = h // step_grid, w // step_grid
+    if gh > 0 and gw > 0 and np.any(wm2 > 0):
+        # Downsample de bloque step_grid x step_grid para no saltar muros delgados entre pasos
+        trim_h, trim_w = gh * step_grid, gw * step_grid
+        grid_blocks = wm2[:trim_h, :trim_w].reshape(gh, step_grid, gw, step_grid)
+        active_cells = np.argwhere(np.any(grid_blocks > 0, axis=(1, 3)))
+        for by, bx in active_cells:
+            y0, x0 = int(by * step_grid), int(bx * step_grid)
+            patch = wm2[y0 : y0 + step_grid, x0 : x0 + step_grid]
+            ly, lx = np.where(patch > 0)
+            pts_grid.append((x0 + int(np.mean(lx)), y0 + int(np.mean(ly))))
 
     ordered_candidates: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
@@ -913,7 +921,7 @@ def optimize_jumps(
         try:
             seg_det = get_wall_seg_detector()
             unscaled_wall_mask = seg_det.predict(base_img)
-            hud_native = get_battle_hud_mask(h, w)
+            hud_native = get_battle_hud_mask(h, w, include_drop_safe_strip=False)
             unscaled_wall_mask[hud_native > 0] = 0
             log.info("🧱 Muros detectados vía WallSegDetector (U-Net): %d px", int(np.count_nonzero(unscaled_wall_mask)))
         except (FileNotFoundError, Exception) as e:
@@ -1115,7 +1123,14 @@ def optimize_jumps(
         hud_margin_px=max(3, int(round(hud_margin_px / scale))),
     )
 
-    max_candidates = 200
+    max_candidates = 240
+    if targets and len(candidates) > 1:
+        t_centers = [t["center"] for t in targets if t["comp"] not in entry_comps] or [t["center"] for t in targets]
+        t_arr = np.asarray(t_centers, dtype=np.float32)
+        c_arr = np.asarray(candidates, dtype=np.float32)
+        d_mat = np.hypot(c_arr[:, 0:1] - t_arr[:, 0][None, :], c_arr[:, 1:2] - t_arr[:, 1][None, :])
+        order = np.argsort(np.min(d_mat, axis=1), kind="stable")
+        candidates = [candidates[int(idx)] for idx in order]
     if len(candidates) > max_candidates:
         candidates = candidates[:max_candidates]
 
@@ -1151,8 +1166,11 @@ def optimize_jumps(
             nearest_labels=nearest_labels,
         )
         if len(touched_comps) >= 2:
+            cand_targets_direct = [t for t in targets if t["comp"] in (touched_comps - entry_comps)]
+            if max_jumps == 1 and not cand_targets_direct:
+                continue
             cand_drop_dist = _get_cand_drop_dist(cand_orig_x, cand_orig_y)
-            cand_targets = [t for t in targets if t["comp"] in (touched_comps - entry_comps)]
+            cand_targets = cand_targets_direct
             if not cand_targets:
                 cand_targets = [t for t in targets if t["comp"] not in entry_comps]
             if not cand_targets:
@@ -1277,6 +1295,9 @@ def optimize_jumps(
 
                 marginal_gain = state.cost - cand_cost
                 if marginal_gain < -1e-6:
+                    continue
+                # En el último nivel sin encadenamiento posible, descartar saltos periféricos de ganancia nula
+                if depth >= max_jumps - 1 and marginal_gain <= 1e-6 and not force_max_jumps:
                     continue
 
                 total_gain = initial_cost - cand_cost

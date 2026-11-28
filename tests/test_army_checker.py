@@ -168,6 +168,101 @@ class TestArmyChecker(unittest.TestCase):
         self.assertIsNone(slots_empty.goblin)
         self.assertEqual(slots_empty.heroes, {})
 
+    def test_find_royal_champion_without_pet_badge_uses_face_crop_fallback(self):
+        """Verifica detección de 4 héroes cuando Royal Champion no lleva la mascota de la plantilla."""
+        rc_tpl = cv2.imread(self.checker.tpl_hero_champion)
+        mp_tpl = cv2.imread(self.checker.tpl_hero_minion_prince)
+        w_tpl = cv2.imread(self.checker.tpl_hero_warden)
+        dd_tpl = cv2.imread(self.checker.tpl_hero_duke_dragon)
+        if any(t is None for t in [rc_tpl, mp_tpl, w_tpl, dd_tpl]):
+            self.skipTest("Plantillas de héroes no encontradas")
+
+        # Simular tarjeta de Royal Champion SIN el badge de mascota (cubrir esquina superior izq)
+        rc_no_pet = rc_tpl.copy()
+        rc_no_pet[0:32, 0:55] = (180, 60, 40)
+
+        frame = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        frame[920:920+rc_no_pet.shape[0], 990:990+rc_no_pet.shape[1]] = rc_no_pet
+        frame[920:920+mp_tpl.shape[0], 1146:1146+mp_tpl.shape[1]] = mp_tpl
+        frame[920:920+w_tpl.shape[0], 1306:1306+w_tpl.shape[1]] = w_tpl
+        frame[920:920+dd_tpl.shape[0], 1466:1466+dd_tpl.shape[1]] = dd_tpl
+
+        rc_pos = self.checker.find_hero_champion_in_battle_bar(frame)
+        self.assertIsNotNone(rc_pos, "Debe detectar Royal Champion sin mascota")
+        self.assertAlmostEqual(rc_pos[0], 990 + rc_tpl.shape[1] // 2, delta=5)
+
+        heroes = self.checker.find_all_heroes_in_battle_bar(frame)
+        self.assertEqual(list(heroes.keys()), ["champion", "minion_prince", "warden", "duke_dragon"])
+
+        slots = self.checker.scan_battle_bar(frame)
+        self.assertEqual(list(slots.heroes.keys()), ["champion", "minion_prince", "warden", "duke_dragon"])
+
+    def test_read_goblin_count_in_battle_bar_and_scan_slots(self):
+        """Verifica la lectura real de 'x85' en la tarjeta de duendes de la barra de batalla."""
+        gob_tpl = cv2.imread(self.checker.tpl_goblin_slot)
+        d8, _ = self.vision._load_template("assets/digits/8.png")
+        d5, _ = self.vision._load_template("assets/digits/5.png")
+        if gob_tpl is None or d8 is None or d5 is None:
+            self.skipTest("Plantilla de duende o dígitos no encontrada")
+
+        frame = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        gx, gy = 310, 916
+        gh, gw = gob_tpl.shape[:2]
+        frame[gy:gy+gh, gx:gx+gw] = gob_tpl
+
+        # Dibujar 'x' minúscula más pequeña a la izquierda + dígitos '85' blancos arriba a la derecha
+        # Colocamos la etiqueta en la esquina superior derecha dentro del ROI de lectura
+        badge_y = gy - 8
+        badge_x = gx + gw // 2 + 2
+        cv2.line(frame, (badge_x, badge_y + 8), (badge_x + 9, badge_y + 18), (255, 255, 255), 2)
+        cv2.line(frame, (badge_x + 9, badge_y + 8), (badge_x, badge_y + 18), (255, 255, 255), 2)
+
+        cur_x = badge_x + 13
+        for dg in (d8, d5):
+            # Binarizar plantilla de dígito al 85% de escala para simular badge de carta
+            sdg = cv2.resize(dg, (max(1, int(dg.shape[1] * 0.85)), max(1, int(dg.shape[0] * 0.85))), interpolation=cv2.INTER_AREA)
+            _, bdg = cv2.threshold(sdg, 190, 255, cv2.THRESH_BINARY)
+            dh, dw = bdg.shape[:2]
+            patch = frame[badge_y:badge_y+dh, cur_x:cur_x+dw]
+            patch[bdg > 0] = (255, 255, 255)
+            cur_x += dw + 1
+
+        slots = self.checker.scan_battle_bar(frame)
+        self.assertIsNotNone(slots.goblin)
+        self.assertEqual(slots.goblin_count, 85)
+
+    def test_read_goblin_count_real_top_badge_offset(self):
+        """Verifica lectura de 'x85' cuando la etiqueta está en el borde superior real de la tarjeta (~th arriba del centro)."""
+        gob_tpl = cv2.imread(self.checker.tpl_goblin_slot)
+        d8, _ = self.vision._load_template("assets/digits/8.png")
+        d5, _ = self.vision._load_template("assets/digits/5.png")
+        if gob_tpl is None or d8 is None or d5 is None:
+            self.skipTest("Plantilla de duende o dígitos no encontrada")
+
+        frame = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        gx, gy = 336, 928
+        gh, gw = gob_tpl.shape[:2]
+        frame[gy:gy+gh, gx:gx+gw] = gob_tpl
+
+        # En captura real (pos cy=967), 'x85' se dibuja ~77px arriba del centro (y=890..916)
+        badge_y = gy - 38
+        badge_x = gx + gw // 2 - 2
+        cv2.line(frame, (badge_x, badge_y + 5), (badge_x + 14, badge_y + 21), (255, 255, 255), 3)
+        cv2.line(frame, (badge_x + 14, badge_y + 5), (badge_x, badge_y + 21), (255, 255, 255), 3)
+
+        cur_x = badge_x + 20
+        for dg in (d8, d5):
+            sdg = cv2.resize(dg, (max(1, int(dg.shape[1] * 1.05)), max(1, int(dg.shape[0] * 1.05))), interpolation=cv2.INTER_AREA)
+            _, bdg = cv2.threshold(sdg, 190, 255, cv2.THRESH_BINARY)
+            dh, dw = bdg.shape[:2]
+            patch = frame[badge_y:badge_y+dh, cur_x:cur_x+dw]
+            patch[bdg > 0] = (255, 255, 255)
+            cur_x += dw + 2
+
+        slots = self.checker.scan_battle_bar(frame)
+        self.assertIsNotNone(slots.goblin)
+        self.assertEqual(slots.goblin_count, 85)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -81,6 +81,57 @@ class TestDeployZoneDetector(unittest.TestCase):
         self.assertGreater(len(pts_bld), 10)
         self.assertGreater(len(pts_grass), 10)
 
+    def test_07_lower_center_hud_boost_heroes_and_cards_blocked(self):
+        """Verifica bloqueo de franja inferior central (y > 750) en settings, HUD y DeployZoneDetector."""
+        from core.config import SETTINGS
+        from vision.hud import get_battle_hud_mask
+
+        self.assertLessEqual(int(SETTINGS["attack"]["safe_drop_y_max"]), 750)
+
+        hud = get_battle_hud_mask(1080, 2400)
+        # Zona sobre Boost Heroes y tarjetas de héroes debe estar bloqueada
+        self.assertEqual(hud[790, 800], 255)
+        self.assertEqual(hud[830, 1200], 255)
+        self.assertEqual(hud[830, 1700], 255)
+
+        mask = self.detector.predict_mask(self.test_img)
+        self.assertIsNotNone(mask)
+        self.assertFalse(self.detector.is_point_deployable(800, 790, mask=mask, safety_margin_px=0))
+        self.assertFalse(self.detector.is_point_deployable(1200, 830, mask=mask, safety_margin_px=0))
+
+        px, py = self.detector.find_closest_deployable_point(1200, 820, margin_px=15, mask=mask)
+        self.assertTrue(py <= 750 or px < 340 or px > 1960, f"Punto proyectado ({px}, {py}) cayó en HUD inferior")
+
+    def test_08_enclosed_holes_filled_and_top_left_coin_hud_blocked(self):
+        """Rellena bolsas interiores 0 cerradas dentro de zona roja y bloquea iconos de botín izquierdo."""
+        from vision.hud import get_battle_hud_mask
+
+        det = DeployZoneDetector.__new__(DeployZoneDetector)
+        det._boundary_pts_cache = {}
+        det._last_dist_map = None
+        det.last_mask = None
+
+        # Aldea prohibida con bolsillo interior cerrado (0) alrededor de (1200, 520)
+        mask = np.zeros((1080, 2400), dtype=np.uint8)
+        mask[280:740, 820:1580] = 1
+        mask[480:560, 1140:1260] = 0
+
+        filled = det._fill_enclosed_holes(mask)
+        self.assertEqual(filled[520, 1200], 1, "El bolsillo interior cerrado debe rellenarse como no-desplegable")
+        self.assertEqual(filled[200, 200], 0, "El césped exterior conectado al borde debe permanecer desplegable")
+
+        px, py = det.find_closest_deployable_point(1200, 520, margin_px=20, mask=mask, safe_bounds=(120, 140, 2280, 750))
+        self.assertTrue(
+            py < 280 or py > 740 or px < 820 or px > 1580,
+            f"El punto proyectado ({px}, {py}) cayó en un bolsillo interior en vez de salir al perímetro exterior",
+        )
+
+        # Iconos de moneda superior izquierda (Available Loot, ej. (25, 183)) deben quedar enmascarados
+        hud = get_battle_hud_mask(1080, 2400)
+        self.assertEqual(hud[183, 25], 255)
+        self.assertEqual(hud[260, 50], 255)
+        self.assertEqual(hud[125, 125], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

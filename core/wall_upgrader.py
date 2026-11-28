@@ -303,8 +303,10 @@ class WallUpgrader:
         if self.source_level is not None and self.target_level is None:
             self.target_level = self.source_level + 1
 
-        # 0. Caché de sesión en RAM para filtros activos
+        # 0. Caché de sesión en RAM para filtros activos y métricas de última pasada
         self._session_filters: Optional[Dict[str, bool]] = None
+        self.last_upgraded_count: int = 0
+        self.last_stop_reason: Optional[str] = None
 
         # 1. Menú del constructor
         self.tpl_build_btn = "assets/buttons/build_btn.png"
@@ -323,6 +325,103 @@ class WallUpgrader:
         self.tpl_upgrade_hammers = "assets/buttons/upgrade_hammers.png"     # Martillos + Upgrade
         self.tpl_confirm = "assets/buttons/confirm_upgrade_btn.png"
         self.tpl_dialog_confirm = "assets/buttons/dialog_confirm_btn.png"   # Botón verde de validación múltiple
+
+    def _controlled_pause(
+        self,
+        config_key: str,
+        default_sec: float,
+        min_safe_sec: float = 0.04,
+        spread: float = 0.15,
+    ) -> float:
+        """
+        Ejecuta una pausa breve con jitter controlado según `economy.<config_key>`.
+        Impone un piso mínimo seguro (`min_safe_sec`) para evitar clics perdidos o desfase de UI.
+        """
+        econ = SETTINGS.get("economy", {})
+        try:
+            configured = float(econ.get(config_key, default_sec))
+        except (TypeError, ValueError):
+            configured = float(default_sec)
+        base_sec = max(float(min_safe_sec), configured)
+        return HumanBehavior.sleep_jittered(
+            base_sec,
+            spread=spread,
+            min_sec=float(min_safe_sec),
+            max_delta=0.12,
+        )
+
+    def resolve_max_walls_per_pass(
+        self,
+        max_walls: Optional[int] = None,
+        available_rss: Optional[int] = None,
+        resource_type: str = "gold",
+        source_level: Optional[int] = None,
+        target_level: Optional[int] = None,
+    ) -> int:
+        """
+        Resuelve el límite de muros a mejorar en una sola pasada (`Upgrade More`),
+        respetando la configuración (`economy.wall_max_upgrades_per_pass`), el tope
+        superior de seguridad (`wall_max_upgrades_upper_limit`) y el presupuesto estimado si se conoce.
+        """
+        econ = SETTINGS.get("economy", {})
+        try:
+            upper_limit = max(1, int(econ.get("wall_max_upgrades_upper_limit", 60)))
+        except (TypeError, ValueError):
+            upper_limit = 60
+
+        if max_walls is not None:
+            raw_limit = int(max_walls)
+        else:
+            try:
+                raw_limit = int(econ.get("wall_max_upgrades_per_pass", 25))
+            except (TypeError, ValueError):
+                raw_limit = 25
+
+        resolved = max(1, min(raw_limit, upper_limit))
+
+        eff_source = source_level if source_level is not None else self.source_level
+        eff_target = target_level if target_level is not None else self.target_level
+        if eff_source is not None and available_rss is not None:
+            affordable = self.strategy.estimate_affordable_walls(
+                available_rss=int(available_rss),
+                source_level=int(eff_source),
+                resource_type=resource_type,
+                target_level=eff_target,
+            )
+            if affordable >= 1:
+                resolved = min(resolved, affordable)
+
+        return max(1, resolved)
+
+    def resolve_max_walls_per_cycle(self, max_walls_cycle: Optional[int] = None) -> int:
+        """Resuelve el límite total de muros mejorables en un ciclo completo."""
+        econ = SETTINGS.get("economy", {})
+        try:
+            upper_limit = max(1, int(econ.get("wall_max_upgrades_upper_limit", 60)))
+        except (TypeError, ValueError):
+            upper_limit = 60
+        max_passes = self.resolve_max_passes_per_resource()
+
+        if max_walls_cycle is not None:
+            raw_cycle = int(max_walls_cycle)
+        else:
+            try:
+                raw_cycle = int(econ.get("wall_max_upgrades_per_cycle", 50))
+            except (TypeError, ValueError):
+                raw_cycle = 50
+        return max(1, min(raw_cycle, upper_limit * max_passes))
+
+    def resolve_max_passes_per_resource(self, max_passes: Optional[int] = None) -> int:
+        """Resuelve cuántas pasadas consecutivas puede intentar por recurso en un ciclo."""
+        econ = SETTINGS.get("economy", {})
+        if max_passes is not None:
+            raw_passes = int(max_passes)
+        else:
+            try:
+                raw_passes = int(econ.get("wall_max_passes_per_resource", 3))
+            except (TypeError, ValueError):
+                raw_passes = 3
+        return max(1, min(raw_passes, 10))
 
     def compare_and_order_resources(
         self,
@@ -434,9 +533,9 @@ class WallUpgrader:
             return
 
         log.info("🔍 Abriendo menú de filtros de Build...")
-        HumanBehavior.reaction_delay()
+        self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.05)
         self.device.tap(*filter_pos)
-        time.sleep(0.8)
+        self._controlled_pause("wall_ui_settle_sec", 0.45, min_safe_sec=0.20)
 
         menu_screen = self.device.screenshot()
         current_state = self.detect_filter_states(menu_screen)
@@ -452,9 +551,9 @@ class WallUpgrader:
             log.info("🎯 Filtro %s en estado inactivo. Activando...", desired_res.upper())
             rx, ry = self.FILTER_BUTTON_TAPS[desired_res]
             tap_x, tap_y = int(rx * w), int(ry * h)
-            HumanBehavior.reaction_delay()
+            self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.04)
             self.device.tap(tap_x, tap_y)
-            time.sleep(0.4)
+            self._controlled_pause("wall_add_settle_sec", 0.24, min_safe_sec=0.12)
             current_state[desired_res] = True
             current_state[other_res] = False
 
@@ -463,15 +562,15 @@ class WallUpgrader:
             log.info("🎯 Filtro PERM en estado inactivo. Activando...")
             rx, ry = self.FILTER_BUTTON_TAPS["perm"]
             tap_x, tap_y = int(rx * w), int(ry * h)
-            HumanBehavior.reaction_delay()
+            self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.04)
             self.device.tap(tap_x, tap_y)
-            time.sleep(0.4)
+            self._controlled_pause("wall_add_settle_sec", 0.24, min_safe_sec=0.12)
             current_state["perm"] = True
 
         # Cerrar el menú desplegable tocando de nuevo el botón de filtro
         log.info("Cerrando desplegable de filtros...")
         self.device.tap(*filter_pos)
-        time.sleep(0.8)
+        self._controlled_pause("wall_ui_settle_sec", 0.45, min_safe_sec=0.20)
 
         self._session_filters = dict(current_state)
 
@@ -594,9 +693,9 @@ class WallUpgrader:
 
             if wall_pos:
                 log.info("🎯 'Wall' encontrado en %s (intento %d/%d). Tocando...", wall_pos, attempt + 1, max_attempts)
-                HumanBehavior.reaction_delay()
+                self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.05)
                 self.device.tap(*wall_pos)
-                time.sleep(0.8)
+                self._controlled_pause("wall_ui_settle_sec", 0.45, min_safe_sec=0.20)
                 return True
 
             if attempt < max_attempts - 1:
@@ -605,8 +704,8 @@ class WallUpgrader:
                 sy_start = int(self.device.height * 0.80)
                 sy_end = int(self.device.height * 0.22)
                 log.debug("📜 Deslizando lista hacia abajo (intento %d): (%d, %d) -> (%d, %d)", attempt + 1, sx, sy_start, sx, sy_end)
-                self.device.swipe(sx, sy_start, sx, sy_end, duration=0.55)
-                time.sleep(1.0)
+                self.device.swipe(sx, sy_start, sx, sy_end, duration=0.45)
+                self._controlled_pause("wall_scroll_settle_sec", 0.55, min_safe_sec=0.25)
 
         log.warning("❌ No se encontró 'Wall' tras %d intentos de desplazamiento.", max_attempts)
         return False
@@ -677,22 +776,35 @@ class WallUpgrader:
     def upgrade_wall(
         self,
         resource_type: str,
-        max_walls: int = 5,
+        max_walls: Optional[int] = None,
         source_level: Optional[int] = None,
         target_level: Optional[int] = None,
+        available_rss: Optional[int] = None,
     ) -> bool:
         """
         Ejecuta el flujo completo y dinámico para mejorar muros en cualquier nivel:
         Build -> Filtro combinado (RSS + Permanente) -> Wall (plantilla global) ->
-        Upgrade More -> Multi-selección dinámica (+1 hasta rojo) -> Upgrade -> Confirmar.
+        Upgrade More -> Multi-selección dinámica (+1 con cadencia controlada hasta rojo/tope) ->
+        Upgrade -> Confirmar.
         """
+        self.last_upgraded_count = 0
+        self.last_stop_reason = None
+
         eff_source = source_level if source_level is not None else self.source_level
         eff_target = target_level if target_level is not None else self.target_level
         if eff_source is not None and eff_target is None:
             eff_target = eff_source + 1
 
+        eff_max_walls = self.resolve_max_walls_per_pass(
+            max_walls=max_walls,
+            available_rss=available_rss,
+            resource_type=resource_type,
+            source_level=eff_source,
+            target_level=eff_target,
+        )
+
         level_str = f"{eff_source}->{eff_target}" if eff_source is not None else "dinámico"
-        log.info("🧱 Iniciando mejora de muros [%s] usando: %s (máx %d muros)", level_str, resource_type.upper(), max_walls)
+        log.info("🧱 Iniciando mejora de muros [%s] usando: %s (máx %d muros)", level_str, resource_type.upper(), eff_max_walls)
 
         # Validación previa de compatibilidad de recurso si el nivel está fijado
         if eff_source is not None and not self.strategy.can_use_resource(eff_source, resource_type, eff_target):
@@ -700,18 +812,36 @@ class WallUpgrader:
                 "⚠️ El nivel %d no admite mejoras con %s (solo Oro para niveles <= 4). Cancelando intento.",
                 eff_source, resource_type.upper()
             )
+            self.last_stop_reason = "invalid_level"
             return False
+
+        # Validación temprana opcional de presupuesto si se informó saldo exacto y nivel
+        if eff_source is not None and available_rss is not None:
+            affordable_est = self.strategy.estimate_affordable_walls(
+                available_rss=int(available_rss),
+                source_level=int(eff_source),
+                resource_type=resource_type,
+                target_level=eff_target,
+            )
+            if affordable_est <= 0:
+                log.warning(
+                    "⚠️ Saldo insuficiente (%s) para mejorar ni 1 muro [%s] con %s.",
+                    f"{int(available_rss):,}", level_str, resource_type.upper()
+                )
+                self.last_stop_reason = "unaffordable"
+                return False
 
         # 1. Abrir menú Build
         screen = self.device.screenshot()
         build_pos = self.vision.find_template(screen, self.tpl_build_btn, threshold=0.78, zona="ESQUINA_INF_DER")
         if not build_pos:
             log.warning("No se encontró el botón Build.")
+            self.last_stop_reason = "build_btn_missing"
             return False
 
-        HumanBehavior.reaction_delay()
+        self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.05)
         self.device.tap(*build_pos)
-        time.sleep(1.0)
+        self._controlled_pause("wall_ui_settle_sec", 0.45, min_safe_sec=0.20)
 
         # 2. Aplicar filtro combinado (RSS + Permanente) y tocar 'Wall' en la lista
         self._apply_filter(resource_type)
@@ -719,6 +849,7 @@ class WallUpgrader:
             log.info("ℹ️ No hay muros pendientes de mejora disponibles (todos al nivel máximo para el TH actual o lista vacía). Omitiendo acción.")
             # Cerrar menú tocando fuera
             self.device.tap(int(self.device.width * 0.25), int(self.device.height * 0.50))
+            self.last_stop_reason = "no_walls_pending"
             return False
 
         # 3. Esperar y tocar "Upgrade More"
@@ -727,12 +858,13 @@ class WallUpgrader:
         )
         if not more_pos:
             log.warning("⚠️ No apareció el botón 'Upgrade More'.")
+            self.last_stop_reason = "upgrade_more_missing"
             return False
 
         log.info("🎯 Botón 'Upgrade More' detectado en %s. Tocando...", more_pos)
-        HumanBehavior.reaction_delay()
+        self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.05)
         self.device.tap(*more_pos)
-        time.sleep(1.0)
+        self._controlled_pause("wall_ui_settle_sec", 0.45, min_safe_sec=0.20)
 
         # 4. Modo multi-selección dinámica según recursos disponibles
         screen = self.device.screenshot()
@@ -748,6 +880,7 @@ class WallUpgrader:
                     if upgrade_btns[0][0] < int(self.device.width * 0.48):
                         log.warning("⚠️ Solo se detectó botón de ORO en pantalla, pero se solicitó ELIXIR. Cancelando intento.")
                         self.device.tap(int(self.device.width * 0.25), int(self.device.height * 0.50))
+                        self.last_stop_reason = "elixir_button_missing"
                         return False
                     target_pos = upgrade_btns[0]
         else:
@@ -758,23 +891,25 @@ class WallUpgrader:
             log.warning("⚠️ Recursos insuficientes ni para mejorar 1 solo muro con %s.", resource_type.upper())
             # Deseleccionar tocando en zona segura del mapa
             self.device.tap(int(self.device.width * 0.25), int(self.device.height * 0.50))
+            self.last_stop_reason = "unaffordable"
             return False
 
         # Localizar botones "+1 Muro" y "-1 Muro"
-        add_one_pos = self.vision.find_template(screen, self.tpl_add_wall_1, threshold=0.72, zona="MITAD_INFERIOR")
-        if not add_one_pos:
-            add_one_pos = (835, 848)
+        detected_add_pos = self.vision.find_template(screen, self.tpl_add_wall_1, threshold=0.72, zona="MITAD_INFERIOR")
+        add_btn_found_by_tpl = detected_add_pos is not None
+        add_one_pos = detected_add_pos if detected_add_pos else (835, 848)
 
         remove_one_pos = self.vision.find_template(screen, self.tpl_remove_wall_1, threshold=0.72, zona="MITAD_INFERIOR")
         if not remove_one_pos:
             remove_one_pos = (418, 850)
 
         current_walls = 1
-        while current_walls < max_walls:
-            log.info("➕ Probando añadir muro (+1)... (actuales: %d)", current_walls)
-            HumanBehavior.reaction_delay()
+        stop_reason = "pass_limit_reached"
+        while current_walls < eff_max_walls:
+            log.info("➕ Probando añadir muro (+1)... (actuales: %d/%d)", current_walls, eff_max_walls)
+            self._controlled_pause("wall_add_tap_delay_sec", 0.10, min_safe_sec=0.04)
             self.device.tap(*add_one_pos)
-            time.sleep(0.7)
+            self._controlled_pause("wall_add_settle_sec", 0.24, min_safe_sec=0.12)
             screen = self.device.screenshot()
 
             # Recalcular posición del botón por si hubo micro-desplazamiento
@@ -788,22 +923,41 @@ class WallUpgrader:
                     current_walls + 1
                 )
                 self.device.tap(*remove_one_pos)
-                time.sleep(0.7)
+                self._controlled_pause("wall_add_settle_sec", 0.24, min_safe_sec=0.12)
+                stop_reason = "insufficient_resources"
                 break
 
             current_walls += 1
             log.info("🎯 %d muro(s) seleccionados y verificados como costeables.", current_walls)
 
+            # Si el botón "+1" se detectaba por plantilla y desapareció (fin de fila/máximo seleccionable), parar ya
+            if add_btn_found_by_tpl and current_walls < eff_max_walls:
+                refreshed_add_pos = self.vision.find_template(
+                    screen, self.tpl_add_wall_1, threshold=0.70, zona="MITAD_INFERIOR"
+                )
+                if refreshed_add_pos:
+                    add_one_pos = refreshed_add_pos
+                else:
+                    log.info("ℹ️ Botón '+1' ya no visible tras %d muro(s) (tope de fila alcanzado).", current_walls)
+                    stop_reason = "add_button_exhausted"
+                    break
+
         # 5. Tocar botón Upgrade con los muros costeables seleccionados
-        screen = self.device.screenshot()
-        btns = self._find_upgrade_buttons_left_to_right(screen)
-        if btns:
-            target_pos = btns[0] if resource_type == "gold" else btns[-1]
+        if stop_reason == "insufficient_resources":
+            screen = self.device.screenshot()
+            btns = self._find_upgrade_buttons_left_to_right(screen)
+            if btns:
+                target_pos = btns[0] if resource_type == "gold" else btns[-1]
+            if not self._is_cost_affordable(screen, target_pos):
+                log.warning("⚠️ El costo sigue en rojo tras retroceder (-1). Cancelando mejora para evitar gasto indebido.")
+                self.device.tap(int(self.device.width * 0.25), int(self.device.height * 0.50))
+                self.last_stop_reason = "unaffordable"
+                return False
 
         log.info("🔨 Ejecutando mejora de %d muro(s) [%s] con %s en %s...", current_walls, level_str, resource_type.upper(), target_pos)
-        HumanBehavior.reaction_delay()
+        self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.05)
         self.device.tap(*target_pos)
-        time.sleep(1.2)
+        self._controlled_pause("wall_confirm_settle_sec", 0.55, min_safe_sec=0.25)
 
         # 6. Manejo de diálogo de validación / confirmación
         screen = self.device.screenshot()
@@ -815,32 +969,32 @@ class WallUpgrader:
 
         if confirm_pos:
             log.info("🎯 Diálogo de validación detectado en %s. Confirmando mejora...", confirm_pos)
-            HumanBehavior.reaction_delay()
+            self._controlled_pause("wall_click_delay_sec", 0.12, min_safe_sec=0.05)
             self.device.tap(*confirm_pos)
-            time.sleep(1.2)
+            self._controlled_pause("wall_confirm_settle_sec", 0.50, min_safe_sec=0.25)
         else:
             log.info("ℹ️ No se requirió diálogo de confirmación adicional o se ejecutó directamente.")
 
-        log.info("✅ ¡%d Muro(s) [%s] mejorado(s) exitosamente usando %s!", current_walls, level_str, resource_type.upper())
-        time.sleep(1.0)
+        self.last_upgraded_count = current_walls
+        self.last_stop_reason = stop_reason
+        log.info("✅ ¡%d Muro(s) [%s] mejorado(s) exitosamente usando %s! (%s)", current_walls, level_str, resource_type.upper(), stop_reason)
         return True
 
     def upgrade_walls_sequence(
         self,
         resources: Optional[List[str]] = None,
-        max_walls: int = 5,
+        max_walls: Optional[int] = None,
         source_level: Optional[int] = None,
         target_level: Optional[int] = None,
         available_gold: Optional[int] = None,
         available_elixir: Optional[int] = None,
+        max_walls_cycle: Optional[int] = None,
+        max_passes: Optional[int] = None,
     ) -> Dict[str, bool]:
         """
         Ejecuta mejoras secuenciales de muro para una lista ordenada de recursos.
-        Aplica el mini sistema de comparación y ordenamiento:
-        - Si no se proporcionan recursos explícitos, compara available_gold y available_elixir
-          y ejecuta primero el recurso más alto.
-        - Si se provee una secuencia, la ejecuta en ese orden de prioridad (el recurso más alto primero).
-        - Si alguna tanda falla o no hay muros pendientes, se detiene la secuencia limpiamente.
+        Aplica el mini sistema de comparación y ordenamiento, y permite múltiples
+        pasadas acotadas dentro del ciclo cuando una fila termina antes del tope de ciclo.
         """
         if resources is None:
             gold = available_gold or 0
@@ -852,21 +1006,83 @@ class WallUpgrader:
                 target_level=target_level,
             )
 
+        pass_limit = self.resolve_max_walls_per_pass(max_walls=max_walls)
+        cycle_limit = self.resolve_max_walls_per_cycle(max_walls_cycle=max_walls_cycle)
+        eff_max_passes = self.resolve_max_passes_per_resource(max_passes=max_passes)
+
         results: Dict[str, bool] = {}
-        for res in resources:
-            log.info("🧱 Ejecutando tanda de mejora de muros para: %s", res.upper())
-            success = self.upgrade_wall(
-                resource_type=res,
-                max_walls=max_walls,
-                source_level=source_level,
-                target_level=target_level,
-            )
-            results[res] = success
-            if not success:
+        total_cycle_upgraded = 0
+
+        for idx, res in enumerate(resources):
+            res_key = str(res).lower()
+            available_rss = available_gold if res_key == "gold" else (available_elixir if res_key == "elixir" else None)
+
+            res_any_success = False
+            for pass_num in range(1, eff_max_passes + 1):
+                remaining_cycle = max(0, cycle_limit - total_cycle_upgraded)
+                if remaining_cycle <= 0:
+                    log.info("🏁 Tope de muros por ciclo alcanzado (%d). Deteniendo tandas adicionales.", cycle_limit)
+                    break
+
+                pass_budget = min(pass_limit, remaining_cycle)
+                if available_rss is not None and (source_level or self.source_level) is not None:
+                    pass_budget = self.resolve_max_walls_per_pass(
+                        max_walls=pass_budget,
+                        available_rss=available_rss,
+                        resource_type=res_key,
+                        source_level=source_level,
+                        target_level=target_level,
+                    )
+
+                log.info(
+                    "🧱 Ejecutando tanda #%d/%d de mejora de muros para: %s (máx %d)",
+                    pass_num, eff_max_passes, res.upper(), pass_budget,
+                )
+                self.last_upgraded_count = 0
+                self.last_stop_reason = None
+                success = self.upgrade_wall(
+                    resource_type=res,
+                    max_walls=pass_budget,
+                    source_level=source_level,
+                    target_level=target_level,
+                )
+                if not success:
+                    break
+
+                res_any_success = True
+                upgraded_now = max(0, int(self.last_upgraded_count))
+                total_cycle_upgraded += upgraded_now
+
+                # Si disponible conocido, descontar gasto estimado para la siguiente pasada del mismo recurso
+                eff_src = source_level if source_level is not None else self.source_level
+                if available_rss is not None and eff_src is not None and upgraded_now > 0:
+                    try:
+                        spent = int(self.strategy.calculate_batch_cost(eff_src, upgraded_now, res_key, target_level=target_level))
+                        available_rss = max(0, int(available_rss) - spent)
+                    except ValueError:
+                        pass
+
+                # Solo continuar a otra pasada si upgrade_wall corrió realmente y terminó por límite de fila/pasada
+                can_continue_same_res = (
+                    pass_num < eff_max_passes
+                    and upgraded_now > 0
+                    and total_cycle_upgraded < cycle_limit
+                    and self.last_stop_reason in ("pass_limit_reached", "add_button_exhausted")
+                )
+                if not can_continue_same_res:
+                    break
+
+                self._controlled_pause("wall_between_passes_delay_sec", 0.30, min_safe_sec=0.15)
+
+            results[res] = res_any_success
+            if not res_any_success:
                 log.info(
                     "ℹ️ La tanda con %s no se ejecutó (sin recursos, sin muros o cancelada). Deteniendo secuencia.",
                     res.upper()
                 )
                 break
-            time.sleep(1.0)
+
+            if idx < len(resources) - 1:
+                self._controlled_pause("wall_between_passes_delay_sec", 0.30, min_safe_sec=0.15)
+
         return results

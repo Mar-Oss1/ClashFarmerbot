@@ -9,6 +9,7 @@ y dónde es legal desplegar (borde exterior y huecos desplegables).
 """
 import os
 import time
+import zlib
 from typing import Optional, Tuple, List
 import cv2
 import numpy as np
@@ -45,6 +46,7 @@ class DeployZoneDetector:
         self.last_prob: Optional[np.ndarray] = None
         self.last_contours: Optional[List[np.ndarray]] = None
         self._last_dist_map: Optional[np.ndarray] = None
+        self._last_frame_fingerprint: Optional[int] = None
         self._boundary_pts_cache: dict[tuple, np.ndarray] = {}
 
         # Parámetros de normalización ImageNet (idénticos al entrenamiento)
@@ -83,6 +85,77 @@ class DeployZoneDetector:
         except Exception as e:
             log.error("Error al inicializar sesión ONNX para DeployZoneDetector: %s", e)
             self._ready = False
+
+    @staticmethod
+    def _compute_frame_fingerprint(screenshot: Optional[np.ndarray]) -> Optional[int]:
+        if screenshot is None or not isinstance(screenshot, np.ndarray) or screenshot.size == 0:
+            return None
+        thumb = cv2.resize(screenshot, (64, 36), interpolation=cv2.INTER_NEAREST)
+        return int(zlib.adler32(thumb.tobytes()))
+
+    def matches_frame(self, screenshot: Optional[np.ndarray]) -> bool:
+        """Retorna True si `last_mask` corresponde exactamente al frame proporcionado (o si no hay huella registrada)."""
+        fp_saved = getattr(self, "_last_frame_fingerprint", None)
+        if fp_saved is None:
+            return self.last_mask is not None
+        fp_curr = self._compute_frame_fingerprint(screenshot)
+        return fp_curr is not None and fp_curr == fp_saved
+
+    def has_valid_mask(
+        self,
+        screenshot: Optional[np.ndarray] = None,
+        min_deployable_ratio: float = 0.02,
+    ) -> bool:
+        """Retorna True si `last_mask` existe, coincide con `screenshot` (si se pasa) y no está degenerada (ej. pantalla negra)."""
+        if self.last_mask is None:
+            return False
+        if screenshot is not None and not self.matches_frame(screenshot):
+            return False
+        return float(np.mean(self.last_mask == 0)) >= float(min_deployable_ratio)
+
+    @staticmethod
+    def _fill_enclosed_holes(binary_mask: np.ndarray) -> np.ndarray:
+        """
+        Rellena bolsas interiores aisladas (pixeles 0 rodeados por área prohibida 1)
+        conservando únicamente las regiones desplegables exteriores (conectadas al borde,
+        franjas laterales fuera de bisel o componentes >= 5% del frame) para evitar caídas
+        en patios cerrados internos que disparan 'YOU CANNOT DEPLOY IN THE RED ZONE!'.
+        """
+        if binary_mask is None or binary_mask.size == 0:
+            return binary_mask
+        h, w = binary_mask.shape[:2]
+        free = (binary_mask == 0).astype(np.uint8)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
+        if num_labels <= 2:
+            return binary_mask
+
+        total_px = h * w
+        min_border_area = max(100, int(0.005 * total_px))
+        min_side_area = max(200, int(0.004 * total_px))
+        min_island_area = int(0.05 * total_px)
+
+        filled = binary_mask.copy()
+        kept_any = False
+        for lbl in range(1, num_labels):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            x = int(stats[lbl, cv2.CC_STAT_LEFT])
+            y = int(stats[lbl, cv2.CC_STAT_TOP])
+            cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            touches_border = (x == 0) or (y == 0) or (x + cw >= w) or (y + ch >= h)
+            near_outer_side = (x <= int(0.12 * w)) or (x + cw >= int(0.88 * w))
+            if (
+                (touches_border and area >= min_border_area)
+                or (near_outer_side and area >= min_side_area)
+                or (area >= min_island_area)
+            ):
+                kept_any = True
+            else:
+                filled[labels == lbl] = 1
+
+        if not kept_any:
+            return binary_mask
+        return filled
 
     def is_ready(self) -> bool:
         return self._ready
@@ -138,20 +211,29 @@ class DeployZoneDetector:
                 probs_flip = exp_flip / np.sum(exp_flip, axis=1, keepdims=True)
                 no_deploy_prob = (no_deploy_prob + probs_flip[0, 1, :, ::-1]) / 2.0
 
-            # Interpolar mapa de probabilidad al tamaño original
+            # Interpolar mapa de probabilidad al tamaño original y rellenar huecos interiores cerrados
             prob_full = cv2.resize(no_deploy_prob, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-            binary_mask = (prob_full >= self.conf_thresh).astype(np.uint8)
+            raw_binary_mask = (prob_full >= self.conf_thresh).astype(np.uint8)
+            binary_mask = self._fill_enclosed_holes(raw_binary_mask)
 
             self.last_prob = prob_full
             self.last_mask = binary_mask
+            self._last_frame_fingerprint = self._compute_frame_fingerprint(orig_img)
 
             if getattr(self, "_boundary_pts_cache", None) is not None:
                 self._boundary_pts_cache.clear()
             else:
                 self._boundary_pts_cache = {}
 
+            # Distancia considerando también bloqueo de UI superior izquierda e inferior central
+            mask_for_dist = binary_mask.copy()
+            scale_x = orig_w / 2400.0
+            scale_y = orig_h / 1080.0
+            mask_for_dist[:int(310 * scale_y), :int(110 * scale_x)] = 1
+            mask_for_dist[int(751 * scale_y):, int(340 * scale_x):int(1960 * scale_x)] = 1
+            mask_for_dist[int(888 * scale_y):, :] = 1
             self._last_dist_map = cv2.distanceTransform(
-                (binary_mask == 0).astype(np.uint8), cv2.DIST_L2, 5
+                (mask_for_dist == 0).astype(np.uint8), cv2.DIST_L2, 5
             )
 
             # Extraer contornos del borde
@@ -185,8 +267,15 @@ class DeployZoneDetector:
         h, w = active_mask.shape[:2]
         ix, iy = int(round(x)), int(round(y))
 
-        # Verificar límites de pantalla
+        # Verificar límites de pantalla y franja inferior central (Boost Heroes / tarjetas de héroes)
         if ix < 10 or ix >= w - 10 or iy < 10 or iy >= h - 10:
+            return False
+
+        scale_x = w / 2400.0
+        scale_y = h / 1080.0
+        if iy > int(750 * scale_y) and int(340 * scale_x) <= ix <= int(1960 * scale_x):
+            return False
+        if iy >= int(888 * scale_y):
             return False
 
         # Si el punto exacto es zona prohibida
@@ -257,7 +346,7 @@ class DeployZoneDetector:
         search_radius_px: int = 500,
         margin_px: int = 25,
         mask: Optional[np.ndarray] = None,
-        safe_bounds: Optional[Tuple[int, int, int, int]] = (120, 140, 2280, 845)
+        safe_bounds: Optional[Tuple[int, int, int, int]] = (120, 140, 2280, 750)
     ) -> Tuple[int, int]:
         """
         Dada una estructura objetivo (almacén, TH, defensa) dentro de la base,
@@ -273,8 +362,20 @@ class DeployZoneDetector:
 
         h, w = active_mask.shape[:2]
 
+        is_same_as_last = mask is None or (
+            getattr(self, "last_mask", None) is not None and mask is self.last_mask
+        )
+        has_cached_dist = (
+            is_same_as_last
+            and getattr(self, "_last_dist_map", None) is not None
+            and self._last_dist_map.shape == active_mask.shape[:2]
+        )
+
+        # Limpiar bolsas interiores cerradas antes de comprobar si el punto ya es desplegable
+        sanitized_mask = active_mask if has_cached_dist else self._fill_enclosed_holes(active_mask)
+
         # Si ya es desplegable y cumple safe_bounds
-        if self.is_point_deployable(target_x, target_y, active_mask, margin_px):
+        if self.is_point_deployable(target_x, target_y, sanitized_mask, margin_px):
             if safe_bounds is None:
                 return (target_x, target_y)
             xmin, ymin, xmax, ymax = safe_bounds
@@ -286,19 +387,18 @@ class DeployZoneDetector:
             self._boundary_pts_cache = {}
 
         # Reutilizar mapa de distancias si corresponde
-        is_same_as_last = mask is None or (
-            getattr(self, "last_mask", None) is not None and mask is self.last_mask
-        )
-        if (
-            is_same_as_last
-            and getattr(self, "_last_dist_map", None) is not None
-            and self._last_dist_map.shape == active_mask.shape[:2]
-        ):
+        if has_cached_dist:
             dist_map = self._last_dist_map
         else:
-            deployable_map = (active_mask == 0).astype(np.uint8)
+            deployable_map = (sanitized_mask == 0).astype(np.uint8)
+            scale_x = w / 2400.0
+            scale_y = h / 1080.0
+            deployable_map[:int(310 * scale_y), :int(110 * scale_x)] = 0
+            deployable_map[int(751 * scale_y):, int(340 * scale_x):int(1960 * scale_x)] = 0
+            deployable_map[int(888 * scale_y):, :] = 0
             dist_map = cv2.distanceTransform(deployable_map, cv2.DIST_L2, 5)
             if is_same_as_last:
+                self.last_mask = sanitized_mask
                 self._last_dist_map = dist_map
 
         cache_key = (margin_px, safe_bounds)
@@ -316,7 +416,7 @@ class DeployZoneDetector:
                 safe_deployable[:, :xmin] = 0
                 safe_deployable[:, xmax:] = 0
 
-            # Extraer únicamente píxeles de frontera/contorno (frontera geométrica exterior)
+            # Extraer únicamente píxeles de frontera exterior del área desplegable segura
             contours, _ = cv2.findContours(safe_deployable, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
             if contours:
                 boundary_pts = np.vstack([c.reshape(-1, 2) for c in contours])
@@ -333,7 +433,7 @@ class DeployZoneDetector:
 
         # Distancia euclidiana mínima contra el array compacto de puntos de frontera
         dists_sq = (boundary_pts[:, 0] - target_x) ** 2 + (boundary_pts[:, 1] - target_y) ** 2
-        min_idx = np.argmin(dists_sq)
+        min_idx = int(np.argmin(dists_sq))
 
         best_x = int(boundary_pts[min_idx, 0])
         best_y = int(boundary_pts[min_idx, 1])

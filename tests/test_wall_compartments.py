@@ -573,6 +573,37 @@ class TestWallCompartments(unittest.TestCase):
         self.assertIn(len(res.jumps), (3, 4), "Debe haber completado los niveles de saltos necesarios")
         self.assertEqual(res.final_cost, 0.0, "Los saltos deben permitir acceso total a los objetivos")
 
+    def test_single_jump_ignores_outer_empty_wall_and_prioritizes_target_adjacent_wall(self):
+        """Con max_jumps=1 y muros distractores exteriores, elige el muro junto al compartimento con objetivo."""
+        from types import SimpleNamespace
+        w, h = 600, 400
+        wall_mask = np.zeros((h, w), dtype=np.uint8)
+        # Muro distractor exterior vacío en esquina superior izquierda
+        cv2.rectangle(wall_mask, (40, 40), (140, 140), 255, 6)
+        # Muro con almacén cerrado en región centro-este fuera de HUD (y < 278)
+        cv2.rectangle(wall_mask, (280, 110), (420, 240), 255, 6)
+
+        storage = SimpleNamespace(
+            cls_name="storage_dark",
+            bbox_xyxy=(330, 155, 370, 195),
+            center=(350, 175),
+            confidence=0.95,
+        )
+        res = optimize_jumps(
+            img_shape=(h, w),
+            wall_mask=wall_mask,
+            detections=[storage],
+            drop_points=[(200, 175)],
+            max_jumps=1,
+            min_wall_pixels=5,
+            grid_scale=1,
+            generate_debug_overlay=False,
+        )
+        self.assertEqual(len(res.jumps), 1)
+        jx, jy, _ = res.jumps[0]
+        self.assertGreater(jx, 220, f"Salto ({jx}, {jy}) cayó en muro exterior vacío en vez del objetivo")
+        self.assertLess(abs(jy - 175), 90, f"Salto ({jx}, {jy}) se desvió del compartimento objetivo")
+
 
 if __name__ == "__main__":
     unittest.main()

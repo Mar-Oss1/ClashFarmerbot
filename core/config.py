@@ -119,6 +119,17 @@ def validate_settings(settings: dict | None = None) -> list[str]:
     if not (0.0 < storage_thresh <= 1.0):
         warnings.append(f"storage_upgrade_trigger_threshold fuera de rango (0.0, 1.0]: {storage_thresh}")
 
+    wall_pass = int(econ.get("wall_max_upgrades_per_pass", 25))
+    wall_cycle = int(econ.get("wall_max_upgrades_per_cycle", 50))
+    wall_upper = int(econ.get("wall_max_upgrades_upper_limit", 60))
+    wall_passes = int(econ.get("wall_max_passes_per_resource", 3))
+    if wall_pass < 1 or wall_upper < 1:
+        warnings.append(f"wall_max_upgrades_per_pass ({wall_pass}) y upper_limit ({wall_upper}) deben ser >= 1")
+    if wall_cycle < wall_pass:
+        warnings.append(f"wall_max_upgrades_per_cycle ({wall_cycle}) debe ser >= wall_max_upgrades_per_pass ({wall_pass})")
+    if wall_passes < 1:
+        warnings.append(f"wall_max_passes_per_resource debe ser >= 1: {wall_passes}")
+
     atk = settings.get("attack", {})
     yolo_conf = float(atk.get("yolo_conf", 0.40))
     if not (0.0 < yolo_conf < 1.0):

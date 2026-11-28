@@ -180,7 +180,8 @@ class WallSegDetector:
             return np.zeros((1, 1), dtype=np.uint8)
 
         orig_h, orig_w = frame_bgr.shape[:2]
-        hud_mask = get_battle_hud_mask(orig_h, orig_w)
+        # Preservar muros reales en y=751..887; la franja vetada de toques solo aplica a candidatos de drop/salto
+        hud_mask = get_battle_hud_mask(orig_h, orig_w, include_drop_safe_strip=False)
 
         if not self.is_ready():
             return self._predict_fallback(frame_bgr, detections, deploy_zone_mask, hud_mask)

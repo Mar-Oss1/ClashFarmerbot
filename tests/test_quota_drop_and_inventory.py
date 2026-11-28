@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch, call
 import cv2
 import numpy as np
 import random
+import time
 
 from vision.yolo_detector import Detection
 from attack.deployment_strategy import (
@@ -178,6 +179,21 @@ class TestTroopInventoryLimits(unittest.TestCase):
         # Debe desplegar exactamente 10 duendes y el inventario quedar en 0
         self.assertEqual(deployed_count, 10)
         self.assertEqual(self.strat._troop_inventory["goblins"], 0)
+
+    def test_deploy_uses_live_goblin_count_from_battle_slots(self):
+        """Si scan_battle_bar detectó goblin_count=85, _deploy_by_structure_quotas usa 85 y no 96."""
+        from vision.army_checker import BattleBarSlots
+
+        self.strat._battle_slots = BattleBarSlots(goblin=(370, 955), goblin_count=85)
+        with patch.object(self.strat, "_execute_single_zone_quota_deploy", return_value=(10, [])) as mock_exec, \
+             patch("attack.deployment_strategy.SETTINGS", {"attack": {"enable_camera_pan": False}}):
+            self.strat._deploy_by_structure_quotas(
+                detections=[],
+                screen_centered=np.zeros((1080, 2400, 3), dtype=np.uint8),
+            )
+
+        self.assertEqual(self.strat._troop_inventory["goblins"], 85)
+        mock_exec.assert_called_once()
 
 
 class TestZonalBoundaryAndDropLegality(unittest.TestCase):
@@ -650,6 +666,279 @@ class TestFlankSpellsAndHasteNearJumps(unittest.TestCase):
         reachable.sort(key=lambda item: loot_priority.get(item[0].cls_name, 1), reverse=True)
         self.assertEqual(reachable[0][0].cls_name, "storage_dark", "storage_dark debe ir de primero")
         self.assertEqual(reachable[1][0].cls_name, "collector_gold", "collector_gold debe ir de segundo")
+
+    def test_center_reserves_jumps_for_pending_ns_flanks_in_quota_deploy(self):
+        """CENTRO no consume los 4 saltos de golpe cuando NORTE y SUR tienen objetivos pendientes válidos."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.mock_dev.screenshot.return_value = screen
+        self.strat._troop_inventory["jump"] = 4
+        self.strat._troop_inventory["haste"] = 0
+        self.strat._troop_inventory["goblins"] = 60
+
+        center_storage = Detection("storage_dark", 0.95, (1170, 470, 1230, 530), (1200, 500))
+        unreached_north = Detection("storage_gold", 0.94, (1170, 160, 1230, 220), (1200, 190))
+        unreached_south = Detection("storage_elixir", 0.93, (1170, 770, 1230, 830), (1200, 800))
+
+        # Flanco NORTE tendrá almacén encerrado (1 salto) y SUR igual (1 salto)
+        north_storage = Detection("storage_gold", 0.94, (1170, 290, 1230, 350), (1200, 320))
+        south_storage = Detection("storage_elixir", 0.93, (1170, 590, 1230, 650), (1200, 620))
+
+        mock_det = MagicMock()
+        mock_det.is_ready.return_value = True
+        mock_det.detect.side_effect = [[north_storage], [south_storage]]
+
+        red_rect = np.array([[1000, 350], [1400, 350], [1400, 700], [1000, 700]], dtype=np.int32)
+        green_rect = np.array([[750, 170], [1650, 170], [1650, 740], [750, 740]], dtype=np.int32)
+
+        def fake_detect_bnd(scr, detections=None, mode=None, zone_name=None):
+            return red_rect, green_rect
+
+        # Con presupuesto 2 en CENTRO (reservando 2 para NORTE+SUR), CENTRO solo puede lanzar <= 2 saltos
+        with patch("attack.deployment_strategy.get_detector", return_value=mock_det), \
+             patch("attack.deployment_strategy.detect_village_boundary", side_effect=fake_detect_bnd), \
+             patch("attack.deployment_strategy.compute_adaptive_jump_targets_from_detections", return_value=[(1050, 480), (1350, 480), (1200, 400), (1200, 600)]) as mock_center_jumps, \
+             patch("attack.jump_planner.plan_flank_jump_crossings", side_effect=[[(1200, 240)], [(1200, 680)]]), \
+             patch.object(self.strat, "_ensure_spell_selected", return_value=True), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch.object(self.strat, "_ensure_super_wall_breaker_selected", return_value=False), \
+             patch.object(self.strat, "_deploy_heroes_spearhead"), \
+             patch("attack.deployment_strategy.SETTINGS", {
+                 "attack": {
+                     "use_spells": True,
+                     "use_yolo": True,
+                     "enable_camera_pan": True,
+                     "enable_full_cross_pan": False,
+                     "min_unreached_targets_for_pan": 1,
+                     "zone_attack_flanks": ["north", "south"],
+                     "use_super_wall_breakers": False,
+                     "use_heroes": False,
+                     "haste_per_breach": 0,
+                     "use_haste_on_deep_corridor": False,
+                     "safe_drop_y_min": 140,
+                     "safe_drop_y_max": 750,
+                     "army_inventory": {"goblins": 60, "swb": 0, "jump": 4, "haste": 0},
+                 }
+             }), \
+             patch("time.sleep"):
+            # Almacén en CENTRO dentro de rectángulo rojo; simular 1 alcanzado en CENTRO y 2 no alcanzados en N/S
+            def custom_get_drop(center, green_contour=None, red_contour=None, extra_margin_px=45.0, zone_name=None, all_detections=None):
+                if zone_name == "CENTRO":
+                    if center == (1200, 190):
+                        return (1200, 120)  # < safe_y_min -> UNREACHED NORTE
+                    if center == (1200, 800):
+                        return (1200, 790)  # > safe_y_max -> UNREACHED SUR
+                    return (760, 500)       # Alcanzable en CENTRO (>150px del centro -> interior locked)
+                return (1200, 160) if zone_name == "NORTE" else (1200, 720)
+
+            with patch.object(self.strat, "_get_drop_point_on_contour", side_effect=custom_get_drop):
+                self.strat._deploy_by_structure_quotas(
+                    detections=[center_storage, unreached_north, unreached_south],
+                    screen_centered=screen,
+                    green_hull=green_rect,
+                    red_contour=red_rect,
+                )
+
+        # Se pidió presupuesto max_jumps_override == 2 para CENTRO
+        self.assertEqual(mock_center_jumps.call_args.kwargs.get("max_jumps_override"), 2)
+        # De 4 saltos, CENTRO usó 2, NORTE usó 1 y SUR usó 1 -> 4 totales distribuidos en 3 zonas
+        self.assertEqual(len(self.strat._used_jump_points), 4)
+        self.assertEqual(self.strat._troop_inventory["jump"], 0)
+
+    def test_late_battle_timer_prevents_late_jump_deployment(self):
+        """Frena el despliegue de saltos si el cronómetro indica poco tiempo restante de batalla."""
+        self.strat._troop_inventory["jump"] = 4
+        self.strat._troop_inventory["haste"] = 0
+        self.strat._troop_inventory["goblins"] = 50
+        # Simular 165s transcurridos de 180s -> quedan ~15s (< 18s centro y < 22s flanco)
+        self.strat._battle_start_ts = time.monotonic() - 165.0
+
+        targets = [
+            Detection("storage_dark", 0.95, (1160, 460, 1240, 540), (1200, 500)),
+        ]
+        with patch.object(self.strat, "_ensure_spell_selected", return_value=True), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch("attack.deployment_strategy.compute_adaptive_jump_targets_from_detections", return_value=[(1100, 480)]):
+            deployed_center = self.strat._deploy_strategic_spells_centered(
+                screen=np.zeros((1080, 2400, 3), dtype=np.uint8),
+                precomputed_detections=targets,
+            )
+            self.strat._deploy_flank_spells(
+                screen=np.zeros((1080, 2400, 3), dtype=np.uint8),
+                zone_name="SUR",
+                reachable_targets=[(targets[0], (1200, 700))],
+                green_contour=np.array([[900, 140], [1500, 140], [1500, 750], [900, 750]]),
+                safe_y_min=140,
+                safe_y_max=750,
+            )
+
+        self.assertEqual(deployed_center, [])
+        self.assertEqual(self.strat._troop_inventory["jump"], 4)
+        self.assertEqual(self.strat._used_jump_points, [])
+
+    def test_center_jump_coordinates_never_land_on_lower_veto_strip(self):
+        """Saltos centrales en y > 750 se ajustan hacia arriba/interior quedando dentro de franja segura."""
+        self.strat._troop_inventory["jump"] = 1
+        self.strat._troop_inventory["haste"] = 0
+        self.strat._troop_inventory["goblins"] = 40
+
+        targets = [
+            Detection("storage_gold", 0.95, (1160, 680, 1240, 740), (1200, 710)),
+        ]
+        with patch.object(self.strat, "_ensure_spell_selected", return_value=True), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch("attack.deployment_strategy.compute_adaptive_jump_targets_from_detections", return_value=[(1200, 790)]):
+            deployed = self.strat._deploy_strategic_spells_centered(
+                screen=np.zeros((1080, 2400, 3), dtype=np.uint8),
+                precomputed_detections=targets,
+            )
+
+        self.assertEqual(len(deployed), 1)
+        jx, jy = deployed[0]
+        self.assertTrue(120 <= jx <= 2280)
+        self.assertTrue(140 <= jy <= 750, f"Salto cayó en franja inferior vetada: ({jx}, {jy})")
+
+    def test_get_drop_point_validates_against_red_contour_and_buildings_in_ai_mode(self):
+        """En modo AI, un punto devuelto dentro de red_contour o edificio se empuja estrictamente al exterior."""
+        from types import SimpleNamespace
+        from core.config import SETTINGS
+        import attack.deployment_strategy as ds_mod
+
+        fake_dz = MagicMock()
+        fake_dz.is_ready.return_value = True
+        fake_dz.last_mask = np.zeros((1080, 2400), dtype=np.uint8)
+        fake_dz.matches_frame.return_value = True
+        fake_dz.has_valid_mask.return_value = True
+        fake_dz.find_closest_deployable_point.return_value = (1180, 520)  # Dentro de zona roja/edificio
+        fake_dz.is_point_deployable.return_value = True
+
+        red_rect = np.array([[950, 350], [1450, 350], [1450, 680], [950, 680]], dtype=np.int32)
+        green_rect = np.array([[850, 250], [1550, 250], [1550, 750], [850, 750]], dtype=np.int32)
+        bld = SimpleNamespace(cls_name="storage_dark", center=(1180, 520), bbox_xyxy=(1130, 470, 1230, 570))
+
+        test_cfg = dict(SETTINGS)
+        test_cfg["attack"] = dict(SETTINGS.get("attack", {}))
+        test_cfg["attack"]["boundary_detection_mode"] = "deploy_zone_finder"
+
+        with patch.dict(ds_mod.SETTINGS, test_cfg), \
+             patch("vision.deploy_zone_detector.get_deploy_zone_detector", return_value=fake_dz):
+            dx, dy = self.strat._get_drop_point_on_contour(
+                (1180, 520),
+                green_rect,
+                red_contour=red_rect,
+                zone_name="CENTRO",
+                all_detections=[bld],
+            )
+
+        self.assertLessEqual(
+            cv2.pointPolygonTest(red_rect, (float(dx), float(dy)), True),
+            0.0,
+            f"Drop ({dx}, {dy}) siguió dentro de red_contour pese a validación cruzada",
+        )
+        self.assertFalse(
+            (1115 <= dx <= 1245 and 455 <= dy <= 585),
+            f"Drop ({dx}, {dy}) cayó sobre huella de edificio",
+        )
+
+    def test_red_zone_bounce_restores_inventory_pushes_outward_and_triggers_ns_pan(self):
+        """Ante banner de zona roja, restaura inventario no gastado, empuja afuera y fuerza paneo N/S."""
+        from types import SimpleNamespace
+        from core.config import SETTINGS
+        import attack.deployment_strategy as ds_mod
+
+        # Crear captura con banner rojo superior 'You cannot deploy troops...' y otra limpia post-empuje
+        screen_clean = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        screen_warn = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        cv2.putText(
+            screen_warn,
+            "YOU CANNOT DEPLOY TROOPS ON THE RED AREA!",
+            (600, 210),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.2,
+            (25, 25, 245),
+            3,
+        )
+        self.assertTrue(DeploymentStrategy.has_red_zone_warning(screen_warn))
+        self.assertFalse(DeploymentStrategy.has_red_zone_warning(screen_clean))
+
+        # Asegurar que un rectángulo rojo sólido (tejado) no dé falso positivo
+        screen_roof = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        cv2.rectangle(screen_roof, (900, 150), (1400, 250), (20, 20, 230), -1)
+        self.assertFalse(DeploymentStrategy.has_red_zone_warning(screen_roof))
+
+        self.mock_dev.width = 2400
+        self.mock_dev.height = 1080
+        self.mock_dev.is_mock = False
+        self.mock_dev.screenshot.side_effect = [screen_warn, screen_clean, screen_clean]
+        self.mock_army.read_goblin_count_in_battle_bar.side_effect = [85, 79, 79]
+
+        mock_det = MagicMock()
+        mock_det.is_ready.return_value = True
+        det_center = SimpleNamespace(
+            cls_name="collector_gold", confidence=0.95, bbox_xyxy=(910, 470, 970, 530), center=(940, 500)
+        )
+        mock_det.detect.return_value = [det_center]
+
+        green_rect = np.array([[700, 200], [1700, 200], [1700, 740], [700, 740]], dtype=np.int32)
+        red_rect = np.array([[850, 350], [1550, 350], [1550, 680], [850, 680]], dtype=np.int32)
+
+        logs_list = []
+        self.strat._troop_inventory["goblins"] = 85
+        self.strat._troop_inventory["swb"] = 0
+        self.strat._troop_inventory["jump"] = 0
+        self.strat._troop_inventory["haste"] = 0
+
+        with patch("attack.deployment_strategy.get_detector", return_value=mock_det), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch("attack.deployment_strategy.HumanBehavior.burst_tap_delay"), \
+             patch("attack.deployment_strategy.HumanBehavior.sleep_jittered"):
+            total_dep, _ = self.strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=logs_list,
+                skip_spells=True,
+                precomputed_screen=screen_clean,
+                precomputed_detections=[det_center],
+                precomputed_green=green_rect,
+                precomputed_red=red_rect,
+            )
+
+        self.assertTrue(self.strat._last_red_zone_bounced)
+        self.assertEqual(total_dep, 2)
+        self.assertEqual(self.strat._troop_inventory["goblins"], 83, "Los 2 duendes rebotados no deben desperdiciarse")
+        self.assertEqual(len(logs_list), 1)
+        clicks = [c[0] for c in self.mock_dev.d.click.call_args_list]
+        self.assertGreater(len(clicks), 2, "Debe reintentar el despliegue tras empujar hacia afuera")
+        self.assertLess(clicks[2][0], clicks[0][0], "El punto reintentado debe haberse empujado hacia el exterior")
+
+        # Ahora verificar que _last_red_zone_bounced dispara paneos Norte/Sur aunque total_dep > 0
+        pan_zones = []
+        def fake_zone_exec(zone_name="CENTRO", deployed_drops_log=None, **kwargs):
+            pan_zones.append(zone_name)
+            if zone_name == "CENTRO":
+                self.strat._last_red_zone_bounced = True
+                self.strat._troop_inventory["goblins"] = 67
+                return 6, []
+            return 2, []
+
+        test_cfg = dict(SETTINGS)
+        test_cfg["attack"] = dict(SETTINGS.get("attack", {}))
+        test_cfg["attack"]["enable_camera_pan"] = True
+        test_cfg["attack"]["enable_full_cross_pan"] = False
+        test_cfg["attack"]["zone_attack_flanks"] = ["north", "south"]
+
+        with patch.dict(ds_mod.SETTINGS, test_cfg), \
+             patch.object(self.strat, "_execute_single_zone_quota_deploy", side_effect=fake_zone_exec), \
+             patch.object(self.strat, "_pan_flank"), \
+             patch.object(self.strat, "_wait_after_pan"), \
+             patch("attack.deployment_strategy.HumanBehavior.sleep_jittered"):
+            self.strat._deploy_by_structure_quotas(
+                detections=[det_center],
+                green_hull=green_rect,
+                red_contour=red_rect,
+                screen_centered=screen_clean,
+            )
+
+        self.assertIn("NORTE", pan_zones)
+        self.assertIn("SUR", pan_zones)
 
 
 if __name__ == "__main__":

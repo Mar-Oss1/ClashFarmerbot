@@ -23,6 +23,7 @@ from attack.jump_planner import (
     find_wall_crossings,
     plan_flank_jump_crossings,
     compute_canonical_diamond_drop,
+    filter_detections_by_target_resource,
 )
 from humanizer.behavior import HumanBehavior
 from core.logger import get_logger
@@ -159,50 +160,6 @@ CANONICAL_RX_BUILDABLE = 885.0
 CANONICAL_RY_BUILDABLE = 664.0
 CANONICAL_RX_GRASS = 955.0
 CANONICAL_RY_GRASS = 715.0
-
-
-def filter_detections_by_target_resource(
-    detections: list[Detection],
-    target_resource: str = "all",
-    include_town_hall: bool = True,
-) -> list[Detection]:
-    """
-    Filtra una lista de detecciones YOLO según el recurso objetivo ("all", "gold", "elixir", "dark"):
-    - 'all': conserva almacenes y recolectores de oro, elixir y oscuro.
-    - 'gold': conserva únicamente storage_gold y collector_gold.
-    - 'elixir': conserva únicamente storage_elixir y collector_elixir.
-    - 'dark' / 'dark_elixir': conserva únicamente storage_dark y collector_dark.
-    - include_town_hall (bool): si True, incluye town_hall junto con el recurso seleccionado.
-      Si False, excluye town_hall de la lista filtrada.
-    """
-    if not detections:
-        return []
-
-    norm_res = (target_resource or "all").strip().lower()
-    if norm_res in ("dark_elixir", "dark"):
-        allowed = {"storage_dark", "collector_dark"}
-    elif norm_res == "gold":
-        allowed = {"storage_gold", "collector_gold"}
-    elif norm_res == "elixir":
-        allowed = {"storage_elixir", "collector_elixir"}
-    else:
-        allowed = {
-            "storage_gold", "storage_elixir", "storage_dark",
-            "collector_gold", "collector_elixir", "collector_dark",
-        }
-
-    if include_town_hall:
-        allowed.add("town_hall")
-
-    filtered: list[Detection] = []
-    for d in detections:
-        cls_name = getattr(d, "cls_name", None)
-        if cls_name is None and isinstance(d, dict):
-            cls_name = d.get("cls_name", "")
-        if cls_name in allowed:
-            filtered.append(d)
-
-    return filtered
 
 
 def compute_corridor_drop_geometry(
@@ -678,8 +635,12 @@ class DeploymentStrategy:
         self._opened_breaches: set[tuple[int, int]] = set()
         self._used_jump_points: list[tuple[int, int]] = []
         self._heroes_deployed_in_battle: bool = False
+        self._last_red_zone_bounced: bool = False
+        self._active_zone_screen: np.ndarray | None = None
         self._battle_slots: BattleBarSlots | None = None
         self._troop_inventory: dict[str, int] = {}
+        self._battle_start_ts: float | None = None
+        self._in_execute_attack: bool = False
         self.target_resource: str = SETTINGS.get("attack", {}).get(
             "target_resource",
             SETTINGS.get("loot_criteria", {}).get("target_resource", "all")
@@ -689,6 +650,16 @@ class DeploymentStrategy:
             SETTINGS.get("loot_criteria", {}).get("include_town_hall", True)
         ))
         self._reset_battle_inventory()
+
+    def _get_remaining_battle_sec(self) -> float | None:
+        """Retorna el tiempo estimado restante de batalla (seg) si el cronómetro de ataque está activo."""
+        start_ts = getattr(self, "_battle_start_ts", None)
+        if start_ts is None:
+            return None
+        jb = SETTINGS.get("attack", {}).get("jump_budget", {})
+        total_sec = float(jb.get("battle_duration_sec", 180.0))
+        elapsed = max(0.0, time.monotonic() - float(start_ts))
+        return max(0.0, total_sec - elapsed)
 
     def filter_detections_by_target_resource(
         self,
@@ -978,17 +949,44 @@ class DeploymentStrategy:
         drop_points: list[tuple[int, int]] | None = None,
         target_resource: Optional[str] = None,
         include_town_hall: Optional[bool] = None,
+        max_jumps_budget: int | None = None,
+        unreached_targets: list[Detection] | None = None,
+        unreviewed_flanks: list[str] | None = None,
+        zone_name: str = "CENTRO",
     ):
         """
         Despliega estratégicamente los Hechizos de Salto con la cámara
         completamente centrada y con zoom-out (inmediatamente después de zoom_out base).
         Soporta inferencia YOLO con fallback transparente a HSV si no hay detecciones o está desactivado.
+        Respeta presupuesto zonal/reserva para flancos, límite de tiempo restante y ajuste geométrico acotado.
         """
         use_spells = SETTINGS.get("attack", {}).get("use_spells", True)
         if not use_spells:
-            return
+            return []
 
         s = screen if screen is not None else self.device.screenshot()
+
+        avail_jumps = int(self._troop_inventory.get("jump", 0))
+        if max_jumps_budget is not None:
+            effective_jump_budget = max(0, min(avail_jumps, int(max_jumps_budget)))
+        elif unreached_targets is not None or unreviewed_flanks is not None or getattr(self, "_battle_start_ts", None) is not None:
+            attack_cfg = SETTINGS.get("attack", {})
+            effective_jump_budget = jump_planner.compute_zone_jump_budget(
+                zone_name=zone_name,
+                available_jumps=avail_jumps,
+                unreached_targets=unreached_targets,
+                remaining_battle_sec=self._get_remaining_battle_sec(),
+                target_resource=target_resource if target_resource is not None else self.target_resource,
+                include_town_hall=include_town_hall if include_town_hall is not None else self.include_town_hall,
+                enable_pan=bool(attack_cfg.get("enable_camera_pan", True)),
+                enable_full_cross_pan=bool(attack_cfg.get("enable_full_cross_pan", True)),
+                configured_flanks=attack_cfg.get("zone_attack_flanks", ["north", "south", "east", "west"]),
+                unreviewed_flanks=unreviewed_flanks,
+                available_goblins=self._troop_inventory.get("goblins", 0),
+                settings_cfg=SETTINGS,
+            )
+        else:
+            effective_jump_budget = avail_jumps
 
         use_yolo = SETTINGS.get("attack", {}).get("use_yolo", False)
         jump_targets = []
@@ -1035,9 +1033,23 @@ class DeploymentStrategy:
                     if loot_targets:
                         drop_points = [compute_canonical_diamond_drop(d.center) for d in loot_targets]
 
-                jump_targets = compute_adaptive_jump_targets_from_detections(
-                    detections, (s.shape[1], s.shape[0]), screen=s, drop_points=drop_points
-                )
+                if effective_jump_budget > 0:
+                    jump_targets = compute_adaptive_jump_targets_from_detections(
+                        detections,
+                        (s.shape[1], s.shape[0]),
+                        screen=s,
+                        drop_points=drop_points,
+                        max_jumps_override=effective_jump_budget,
+                    )
+                if jump_targets and detections:
+                    jump_targets = jump_planner.filter_and_relocate_peripheral_jumps(
+                        jump_targets,
+                        detections=detections,
+                        screen=s,
+                        screen_size=(s.shape[1], s.shape[0]),
+                        drop_points=drop_points,
+                        settings_cfg=SETTINGS,
+                    )
                 # Guardar imagen anotada en logs/yolo/ para análisis de fallos y reentrenamiento
                 try:
                     self._save_yolo_attack_debug(s, detections, jump_targets)
@@ -1048,7 +1060,7 @@ class DeploymentStrategy:
         else:
             log.warning("Detector YOLO no disponible o no listo, fallback a HSV")
 
-        if not jump_targets:
+        if not jump_targets and effective_jump_budget > 0:
             # Fallback a HSV
             quads = self.storage_detector.scan_storage_candidates(s)
             if quads["all"] and not skip_touch_verification:
@@ -1065,21 +1077,66 @@ class DeploymentStrategy:
                     log.info("👆 Verificación táctil interactiva sobre candidato YOLO en %s...", storage_dets[0].center)
                     self.storage_detector.verify_storage_interactively(storage_dets[0].center)
 
-        # Despliegue de los Hechizos de Salto con jitter táctil y pausas naturales
+        # Despliegue de los Hechizos de Salto con ajuste geométrico acotado y validación segura
         deployed_targets = []
-        if self._troop_inventory.get("jump", 0) > 0 and self._ensure_spell_selected("jump"):
+        s_h, s_w = (s.shape[0], s.shape[1]) if (s is not None and hasattr(s, "shape")) else (1080, 2400)
+        hud_safe = get_battle_hud_mask(s_h, s_w, include_drop_safe_strip=True)
+        village_anchor = jump_planner.get_zone_anchor_center(zone_name, (s_w, s_h), settings_cfg=SETTINGS)
+        safe_y_min = int(SETTINGS.get("attack", {}).get("safe_drop_y_min", self._SAFE_Y_MIN))
+        safe_y_max = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", self._SAFE_Y_MAX))
+
+        if (
+            effective_jump_budget > 0
+            and self._troop_inventory.get("jump", 0) > 0
+            and self._troop_inventory.get("goblins", 0) > 0
+            and self._ensure_spell_selected("jump")
+        ):
+            cast_count = 0
             for target in jump_targets:
-                if self._troop_inventory.get("jump", 0) <= 0:
+                if cast_count >= effective_jump_budget or self._troop_inventory.get("jump", 0) <= 0:
                     break
+                rem_sec = self._get_remaining_battle_sec()
+                min_rem = float(SETTINGS.get("attack", {}).get("jump_budget", {}).get("min_remaining_sec_for_jump", 18.0))
+                if rem_sec is not None and rem_sec < min_rem:
+                    log.info("⏱️ [%s] Deteniendo salto adicional por tiempo restante insuficiente (%.1fs < %.1fs).", zone_name, rem_sec, min_rem)
+                    break
+
                 if isinstance(target, (tuple, list)) and len(target) == 2 and isinstance(target[0], str):
                     name, pt = target
                 else:
                     name, pt = "Salto Adaptativo YOLO", target
-                jx = int(pt[0] + random.randint(-3, 3))
-                jy = int(pt[1] + random.randint(-3, 3))
+
+                adj_x, adj_y = jump_planner.adjust_jump_point_geometry(
+                    (int(pt[0]), int(pt[1])),
+                    village_center=village_anchor,
+                    screen_size=(s_w, s_h),
+                    zone_name=zone_name,
+                    safe_x_min=self._SAFE_X_MIN,
+                    safe_x_max=self._SAFE_X_MAX,
+                    safe_y_min=safe_y_min,
+                    safe_y_max=safe_y_max,
+                    hud_mask=hud_safe,
+                    settings_cfg=SETTINGS,
+                )
+                jx = int(adj_x + random.randint(-3, 3))
+                jy = int(adj_y + random.randint(-3, 3))
+                jx, jy = jump_planner.adjust_jump_point_geometry(
+                    (jx, jy),
+                    screen_size=(s_w, s_h),
+                    zone_name=zone_name,
+                    inward_shift_px=0.0,
+                    upward_shift_px=0.0,
+                    safe_x_min=self._SAFE_X_MIN,
+                    safe_x_max=self._SAFE_X_MAX,
+                    safe_y_min=safe_y_min,
+                    safe_y_max=safe_y_max,
+                    hud_mask=hud_safe,
+                    settings_cfg=SETTINGS,
+                )
                 log.info("  🟢 Lanzando Hechizo de Salto en %s ((%d, %d))... (Remanente: %d)", name, jx, jy, self._troop_inventory.get("jump", 0) - 1)
                 self.device.tap(jx, jy)
                 self._troop_inventory["jump"] -= 1
+                cast_count += 1
                 deployed_targets.append((jx, jy))
                 self._used_jump_points.append((jx, jy))
                 time.sleep(random.uniform(0.32, 0.42))
@@ -1334,7 +1391,8 @@ class DeploymentStrategy:
         detector = get_detector()
 
         def _filter_hud_dets(raw_dets: list[Detection], fh: int, fw: int) -> list[Detection]:
-            h_mask = get_battle_hud_mask(fh, fw)
+            # Excluir solo HUD opaco (no ocultar edificios visibles en 751..887 necesarios para detectar flanco Sur)
+            h_mask = get_battle_hud_mask(fh, fw, include_drop_safe_strip=False)
             valid = []
             for d in raw_dets:
                 if d.confidence < 0.50:
@@ -1644,6 +1702,114 @@ class DeploymentStrategy:
     _SAFE_Y_MIN = 138
     _SAFE_Y_MAX = 845
 
+    @staticmethod
+    def has_red_zone_warning(screen: np.ndarray | None) -> bool:
+        """
+        Detecta el banner rojo superior de Clash of Clans:
+        'You cannot deploy troops on the red area!' / '...in the red zone!'.
+        Opera sobre la franja superior central evitando confundir edificios rojos sólidos.
+        """
+        if screen is None or not isinstance(screen, np.ndarray) or screen.size == 0 or screen.ndim != 3:
+            return False
+        h, w = screen.shape[:2]
+        scale_x, scale_y = w / 2400.0, h / 1080.0
+        y1 = max(0, int(115 * scale_y))
+        y2 = min(h, int(315 * scale_y))
+        x1 = max(0, int(500 * scale_x))
+        x2 = min(w, int(1900 * scale_x))
+        if y2 <= y1 or x2 <= x1:
+            return False
+
+        roi = screen[y1:y2, x1:x2]
+        b = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        r = roi[:, :, 2].astype(np.int16)
+        max_gb = np.maximum(g, b)
+        red_text_mask = (r >= 190) & (g <= 85) & (b <= 85) & ((r - max_gb) >= 115)
+        area = int(np.count_nonzero(red_text_mask))
+        min_area = max(180, int(350 * scale_x * scale_y))
+        if area < min_area:
+            return False
+
+        ys, xs = np.where(red_text_mask)
+        span_x = int(xs.max() - xs.min()) + 1
+        if span_x < int(240 * scale_x):
+            return False
+
+        # Comprobar banda de texto horizontal compacta (p10..p90) y descartar bloques sólidos de edificios
+        band_h = float(np.percentile(ys, 90) - np.percentile(ys, 10)) + 1.0
+        if band_h > 90.0 * scale_y:
+            return False
+
+        span_y = max(1, int(ys.max() - ys.min()) + 1)
+        fill_ratio = float(area) / float(span_x * span_y)
+        return 0.04 <= fill_ratio <= 0.62
+
+    def _push_drop_outward(
+        self,
+        point: tuple[float, float],
+        building_center: tuple[float, float],
+        zone_name: str | None = None,
+        push_px: float = 45.0,
+        safe_bounds: tuple[int, int, int, int] | None = None,
+        red_contour: np.ndarray | None = None,
+        hud_mask: np.ndarray | None = None,
+        all_detections: list | None = None,
+    ) -> tuple[int, int]:
+        """Desplaza un punto radialmente hacia el césped exterior lejos de muros, edificios y HUD."""
+        w = getattr(self.device, "width", 2400) if self.device else 2400
+        h = getattr(self.device, "height", 1080) if self.device else 1080
+        c_pt = jump_planner.get_zone_anchor_center(zone_name or "CENTRO", (w, h), settings_cfg=SETTINGS)
+
+        dx = float(point[0] - c_pt[0])
+        dy = float(point[1] - c_pt[1])
+        dist_c = float(np.hypot(dx, dy))
+        if dist_c <= 1e-3:
+            dx = float(point[0] - building_center[0])
+            dy = float(point[1] - building_center[1])
+            dist_c = float(np.hypot(dx, dy))
+        if dist_c <= 1e-3:
+            dx, dy, dist_c = 0.0, -1.0, 1.0
+        ux, uy = dx / dist_c, dy / dist_c
+
+        if safe_bounds is None:
+            safe_y_max = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", self._SAFE_Y_MAX))
+            safe_bounds = (self._SAFE_X_MIN, self._SAFE_Y_MIN, self._SAFE_X_MAX, safe_y_max)
+        xmin, ymin, xmax, ymax = safe_bounds
+
+        cur_x, cur_y = float(point[0]), float(point[1])
+        # Si ya cayó sobre una detección o dentro de zona roja, avanzar en pasos hasta despejar
+        total_push = float(push_px)
+        cand_x = int(np.clip(round(cur_x + total_push * ux), xmin, xmax))
+        cand_y = int(np.clip(round(cur_y + total_push * uy), ymin, ymax))
+
+        for step_extra in (0.0, 25.0, 50.0, 75.0):
+            tx = int(np.clip(round(cur_x + (total_push + step_extra) * ux), xmin, xmax))
+            ty = int(np.clip(round(cur_y + (total_push + step_extra) * uy), ymin, ymax))
+            in_red = (
+                red_contour is not None
+                and len(red_contour) >= 3
+                and cv2.pointPolygonTest(red_contour, (float(tx), float(ty)), True) > -18.0
+            )
+            in_bld = False
+            if all_detections:
+                for det in all_detections:
+                    bx1, by1, bx2, by2 = getattr(det, "bbox_xyxy", (0, 0, -1, -1))
+                    if (bx1 - 15) <= tx <= (bx2 + 15) and (by1 - 15) <= ty <= (by2 + 15):
+                        in_bld = True
+                        break
+            in_hud = (
+                hud_mask is not None
+                and 0 <= ty < hud_mask.shape[0]
+                and 0 <= tx < hud_mask.shape[1]
+                and hud_mask[ty, tx] > 0
+            )
+            cand_x, cand_y = tx, ty
+            if not in_red and not in_bld and not in_hud:
+                break
+
+        return cand_x, cand_y
+
     def _get_drop_point_on_contour(
         self,
         building_center: tuple[float, float],
@@ -1652,32 +1818,19 @@ class DeploymentStrategy:
         extra_margin_px: float = 45.0,
         zone_name: str | None = None,
         all_detections: list | None = None,
+        screen: np.ndarray | None = None,
     ) -> tuple[int, int]:
         """
         Retorna el punto de despliegue sobre el anillo exterior garantizado.
-        Si boundary_detection_mode es deploy_zone_finder, la IA decide de forma autónoma
-        el punto de césped legal más cercano al edificio objetivo sin reglas geométricas fijas.
+        Valida siempre contra contorno rojo, huellas de edificios, HUD y DeployZoneDetector
+        cuando su máscara corresponde al frame actual.
         """
-        # Modo Modelo Puro IA (Deploy Zone Finder U-Net):
-        mode = SETTINGS.get("attack", {}).get("boundary_detection_mode", "deploy_zone_finder")
-        if mode in ("deploy_zone_finder", "ai", "ai_deploy_zone"):
-            try:
-                from vision.deploy_zone_detector import get_deploy_zone_detector
-                dz = get_deploy_zone_detector()
-                if dz and dz.is_ready() and dz.last_mask is not None:
-                    dz_x, dz_y = dz.find_closest_deployable_point(
-                        int(round(building_center[0])), int(round(building_center[1])),
-                        margin_px=25,
-                        safe_bounds=(self._SAFE_X_MIN, self._SAFE_Y_MIN, self._SAFE_X_MAX, self._SAFE_Y_MAX)
-                    )
-                    if dz.is_point_deployable(dz_x, dz_y, safety_margin_px=15):
-                        return dz_x, dz_y
-            except Exception as e_dz:
-                log.debug("Fallback de DeployZoneDetector a Rombo Canónico: %s", e_dz)
-
-        # Desplazamiento del centroide si estamos en vista paneada (NORTE/SUR)
-        w = getattr(self.device, "width", 2400) if self.device else 2400
-        h = getattr(self.device, "height", 1080) if self.device else 1080
+        screen_ctx = screen if screen is not None else getattr(self, "_active_zone_screen", None)
+        w = screen_ctx.shape[1] if (screen_ctx is not None and getattr(screen_ctx, "ndim", 0) >= 2) else (getattr(self.device, "width", 2400) if self.device else 2400)
+        h = screen_ctx.shape[0] if (screen_ctx is not None and getattr(screen_ctx, "ndim", 0) >= 2) else (getattr(self.device, "height", 1080) if self.device else 1080)
+        safe_y_max = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", self._SAFE_Y_MAX))
+        safe_bounds = (self._SAFE_X_MIN, self._SAFE_Y_MIN, self._SAFE_X_MAX, safe_y_max)
+        hud_mask = get_battle_hud_mask(h, w, include_drop_safe_strip=True)
 
         if zone_name == "NORTE":
             c_pt = (w * 0.50, h * 1.25)
@@ -1690,41 +1843,99 @@ class DeploymentStrategy:
         else:
             c_pt = CANONICAL_CENTER
 
-        drop_x, drop_y = compute_canonical_diamond_drop(
-            building_center=building_center,
-            center_pt=c_pt,
-            rx_grass=CANONICAL_RX_GRASS,
-            ry_grass=CANONICAL_RY_GRASS,
-            safe_y_min=self._SAFE_Y_MIN,
-            safe_y_max=self._SAFE_Y_MAX,
-            safe_x_min=self._SAFE_X_MIN,
-            safe_x_max=self._SAFE_X_MAX,
-        )
-
-        # Verificación activa contra la zona roja de exclusión:
-        # Si el punto resultante queda a menos de 18px del polígono rojo o dentro, empujar hacia afuera
-        if red_contour is not None and len(red_contour) >= 3:
-            dist_red = cv2.pointPolygonTest(red_contour, (float(drop_x), float(drop_y)), True)
-            if dist_red > -18.0:
-                dx = float(building_center[0] - c_pt[0])
-                dy = float(building_center[1] - c_pt[1])
-                dist_c = float(np.hypot(dx, dy))
-                if dist_c > 1e-3:
-                    ux, uy = dx / dist_c, dy / dist_c
-                    push_dist = 22.0 + max(0.0, dist_red)
-                    drop_x = int(np.clip(round(drop_x + push_dist * ux), self._SAFE_X_MIN, self._SAFE_X_MAX))
-                    drop_y = int(np.clip(round(drop_y + push_dist * uy), self._SAFE_Y_MIN, self._SAFE_Y_MAX))
-
-        # Doble verificación con DeployZoneDetector (IA) si tiene máscara en caché
+        dz_active = None
+        mode = SETTINGS.get("attack", {}).get("boundary_detection_mode", "deploy_zone_finder")
         try:
             from vision.deploy_zone_detector import get_deploy_zone_detector
             dz = get_deploy_zone_detector()
-            if dz and dz.is_ready() and dz.last_mask is not None:
-                if not dz.is_point_deployable(drop_x, drop_y, safety_margin_px=15):
-                    drop_x, drop_y = dz.find_closest_deployable_point(drop_x, drop_y, margin_px=25)
+            if dz and dz.is_ready():
+                has_valid = (
+                    dz.has_valid_mask(screen_ctx)
+                    if hasattr(dz, "has_valid_mask")
+                    else (dz.last_mask is not None and (screen_ctx is None or dz.matches_frame(screen_ctx)))
+                )
+                if has_valid:
+                    dz_active = dz
         except Exception:
-            pass
+            dz_active = None
 
+        drop_x = None
+        drop_y = None
+        if mode in ("deploy_zone_finder", "ai", "ai_deploy_zone") and dz_active is not None:
+            try:
+                dz_x, dz_y = dz_active.find_closest_deployable_point(
+                    int(round(building_center[0])), int(round(building_center[1])),
+                    margin_px=25,
+                    safe_bounds=safe_bounds,
+                )
+                if dz_active.is_point_deployable(dz_x, dz_y, safety_margin_px=15):
+                    drop_x, drop_y = dz_x, dz_y
+            except Exception as e_dz:
+                log.debug("Fallback de DeployZoneDetector a Rombo Canónico: %s", e_dz)
+
+        if drop_x is None or drop_y is None:
+            drop_x, drop_y = compute_canonical_diamond_drop(
+                building_center=building_center,
+                center_pt=c_pt,
+                rx_grass=CANONICAL_RX_GRASS,
+                ry_grass=CANONICAL_RY_GRASS,
+                safe_y_min=self._SAFE_Y_MIN,
+                safe_y_max=safe_y_max,
+                safe_x_min=self._SAFE_X_MIN,
+                safe_x_max=self._SAFE_X_MAX,
+            )
+
+        # Verificación cruzada estricta contra zona roja, huellas de edificios y HUD
+        needs_push = False
+        push_amount = 22.0
+        if red_contour is not None and len(red_contour) >= 3:
+            dist_red = cv2.pointPolygonTest(red_contour, (float(drop_x), float(drop_y)), True)
+            if dist_red > -18.0:
+                needs_push = True
+                push_amount = max(push_amount, 22.0 + max(0.0, dist_red))
+
+        if all_detections:
+            for det in all_detections:
+                bx1, by1, bx2, by2 = getattr(det, "bbox_xyxy", (0, 0, -1, -1))
+                if (bx1 - 15) <= drop_x <= (bx2 + 15) and (by1 - 15) <= drop_y <= (by2 + 15):
+                    needs_push = True
+                    push_amount = max(push_amount, float(extra_margin_px))
+                    break
+
+        if 0 <= drop_y < h and 0 <= drop_x < w and hud_mask[drop_y, drop_x] > 0:
+            needs_push = True
+
+        if needs_push:
+            drop_x, drop_y = self._push_drop_outward(
+                (drop_x, drop_y),
+                building_center,
+                zone_name=zone_name,
+                push_px=push_amount,
+                safe_bounds=safe_bounds,
+                red_contour=red_contour,
+                hud_mask=hud_mask,
+                all_detections=all_detections,
+            )
+
+        # Doble verificación final con DeployZoneDetector (IA) cuando su máscara corresponde al frame actual
+        if dz_active is not None:
+            try:
+                if not dz_active.is_point_deployable(drop_x, drop_y, safety_margin_px=15):
+                    proj_x, proj_y = dz_active.find_closest_deployable_point(
+                        drop_x, drop_y, margin_px=25, safe_bounds=safe_bounds
+                    )
+                    in_red_proj = (
+                        red_contour is not None
+                        and len(red_contour) >= 3
+                        and cv2.pointPolygonTest(red_contour, (float(proj_x), float(proj_y)), True) > 0.0
+                    )
+                    if not in_red_proj:
+                        drop_x, drop_y = proj_x, proj_y
+            except Exception:
+                pass
+
+        drop_x = int(np.clip(drop_x, self._SAFE_X_MIN, self._SAFE_X_MAX))
+        drop_y = int(np.clip(drop_y, self._SAFE_Y_MIN, safe_y_max))
         return drop_x, drop_y
 
     def _storages_are_interior_locked(
@@ -1805,23 +2016,54 @@ class DeploymentStrategy:
         reachable_targets: list,
         green_contour: np.ndarray,
         safe_y_min: int,
-        safe_y_max: int
+        safe_y_max: int,
+        unreviewed_flanks: list[str] | None = None,
+        pending_flank_targets: list | None = None,
     ):
         """
         Lanza Hechizos de Salto adaptativos en vistas de flanco (NORTE, SUR, ESTE, OESTE)
         si hay almacenes o TH protegidos por muros interiores y quedan saltos disponibles (jump > 0).
+        Respeta presupuesto/reserva por flancos, margen temporal mínimo y ajuste geométrico acotado.
         Si queda aceleración (haste > 0), lanza Haste junto al Salto para acelerar a los duendes.
         """
-        if self._troop_inventory.get("jump", 0) <= 0:
+        if self._troop_inventory.get("jump", 0) <= 0 or self._troop_inventory.get("goblins", 0) <= 0:
             return
 
         storages = [item for item in reachable_targets if "storage" in item[0].cls_name or item[0].cls_name == "town_hall"]
         if not storages:
             return
 
+        attack_cfg = SETTINGS.get("attack", {})
+        flank_budget = jump_planner.compute_zone_jump_budget(
+            zone_name=zone_name,
+            available_jumps=self._troop_inventory.get("jump", 0),
+            unreached_targets=pending_flank_targets,
+            remaining_battle_sec=self._get_remaining_battle_sec(),
+            target_resource=self.target_resource,
+            include_town_hall=self.include_town_hall,
+            enable_pan=bool(attack_cfg.get("enable_camera_pan", True)),
+            enable_full_cross_pan=bool(attack_cfg.get("enable_full_cross_pan", True)),
+            configured_flanks=attack_cfg.get("zone_attack_flanks", ["north", "south", "east", "west"]),
+            unreviewed_flanks=unreviewed_flanks,
+            available_goblins=self._troop_inventory.get("goblins", 0),
+            settings_cfg=SETTINGS,
+        )
+        if flank_budget <= 0:
+            return
+
+        scr_h, scr_w = (screen.shape[0], screen.shape[1]) if (isinstance(screen, np.ndarray) and screen.size > 0) else (1080, 2400)
+        hud_safe = get_battle_hud_mask(scr_h, scr_w, include_drop_safe_strip=True)
+        jb_cfg = attack_cfg.get("jump_budget", {})
+        min_rem_flank = float(jb_cfg.get("min_remaining_sec_for_flank_jump", jb_cfg.get("min_remaining_sec_for_jump", 22.0)))
+
         active_jumps = getattr(self, "_used_jump_points", [])
+        flank_jumps_cast = 0
         for target_d, (drop_x, drop_y) in storages:
-            if self._troop_inventory.get("jump", 0) <= 0:
+            if flank_jumps_cast >= flank_budget or self._troop_inventory.get("jump", 0) <= 0:
+                break
+            rem_sec = self._get_remaining_battle_sec()
+            if rem_sec is not None and rem_sec < min_rem_flank:
+                log.info("⏱️ [%s] Deteniendo salto en flanco por poco tiempo restante (%.1fs < %.1fs).", zone_name, rem_sec, min_rem_flank)
                 break
 
             tx, ty = int(target_d.center[0]), int(target_d.center[1])
@@ -1841,17 +2083,33 @@ class DeploymentStrategy:
                     crossings = []
 
             dist_to_drop = np.hypot(tx - drop_x, ty - drop_y)
+            best_crossing = jump_planner.select_best_inner_wall_crossing(
+                crossings, (tx, ty), settings_cfg=SETTINGS
+            )
 
-            # Si hay muros detectados o el almacén está en profundidad (>150px del borde)
-            if len(crossings) >= 1 or dist_to_drop > 150.0:
-                if len(crossings) >= 1:
-                    jump_x, jump_y = crossings[0]
-                else:
-                    jump_x = int(round(drop_x + 0.55 * (tx - drop_x)))
-                    jump_y = int(round(drop_y + 0.55 * (ty - drop_y)))
+            # Solo lanzar salto si hay cruce interior real cerca del objetivo (o en modo offline sin captura)
+            jump_pt_raw = best_crossing
+            if jump_pt_raw is None and not (isinstance(screen, np.ndarray) and screen.size > 0) and dist_to_drop > 150.0:
+                jump_pt_raw = (
+                    int(round(drop_x + 0.55 * (tx - drop_x))),
+                    int(round(drop_y + 0.55 * (ty - drop_y))),
+                )
 
-                jump_x = int(np.clip(jump_x, self._SAFE_X_MIN, self._SAFE_X_MAX))
-                jump_y = int(np.clip(jump_y, safe_y_min, safe_y_max))
+            if jump_pt_raw is not None:
+                jump_x, jump_y = jump_pt_raw
+
+                jump_x, jump_y = jump_planner.adjust_jump_point_geometry(
+                    (int(jump_x), int(jump_y)),
+                    target_center=(tx, ty),
+                    screen_size=(scr_w, scr_h),
+                    zone_name=zone_name,
+                    safe_x_min=self._SAFE_X_MIN,
+                    safe_x_max=self._SAFE_X_MAX,
+                    safe_y_min=safe_y_min,
+                    safe_y_max=safe_y_max,
+                    hud_mask=hud_safe,
+                    settings_cfg=SETTINGS,
+                )
 
                 # Separación mínima con otros saltos
                 if any(np.hypot(jump_x - jx, jump_y - jy) < 90.0 for jx, jy in active_jumps):
@@ -1860,12 +2118,26 @@ class DeploymentStrategy:
                 if self._ensure_spell_selected("jump"):
                     jx = int(jump_x + random.randint(-3, 3))
                     jy = int(jump_y + random.randint(-3, 3))
+                    jx, jy = jump_planner.adjust_jump_point_geometry(
+                        (jx, jy),
+                        screen_size=(scr_w, scr_h),
+                        zone_name=zone_name,
+                        inward_shift_px=0.0,
+                        upward_shift_px=0.0,
+                        safe_x_min=self._SAFE_X_MIN,
+                        safe_x_max=self._SAFE_X_MAX,
+                        safe_y_min=safe_y_min,
+                        safe_y_max=safe_y_max,
+                        hud_mask=hud_safe,
+                        settings_cfg=SETTINGS,
+                    )
                     log.info(
                         "  🟢 [%s] Lanzando Hechizo de Salto sobre muro hacia %s en (%d, %d)... (Remanente: %d)",
                         zone_name, target_d.cls_name, jx, jy, self._troop_inventory.get("jump", 0) - 1
                     )
                     self.device.tap(jx, jy)
                     self._troop_inventory["jump"] -= 1
+                    flank_jumps_cast += 1
                     active_jumps.append((jx, jy))
                     time.sleep(random.uniform(0.32, 0.42))
 
@@ -1884,6 +2156,8 @@ class DeploymentStrategy:
         precomputed_detections: list | None = None,
         precomputed_green: np.ndarray | None = None,
         precomputed_red: np.ndarray | None = None,
+        unreviewed_flanks: list[str] | None = None,
+        pending_flank_targets: list | None = None,
     ) -> tuple[int, list]:
         """
         Ejecuta un ciclo completo y autónomo de ataque sobre el viewport actual en pantalla:
@@ -1908,13 +2182,14 @@ class DeploymentStrategy:
 
         raw_dets = precomputed_detections if precomputed_detections is not None else detector.detect(screen)
         raw_dets = self.filter_detections_by_target_resource(raw_dets)
-        hud_mask = get_battle_hud_mask(h, w)
+        hud_visible = get_battle_hud_mask(h, w, include_drop_safe_strip=False)
+        hud_mask = get_battle_hud_mask(h, w, include_drop_safe_strip=True)
 
-        # Filtrar detecciones válidas en área activa
+        # Filtrar detecciones válidas en el campo visible (excluir barra opaca >=888 sin ocultar objetivos 751..887)
         valid_dets = []
         for d in raw_dets:
             cx, cy = d.center
-            if 0 <= cy < h and 0 <= cx < w and hud_mask[cy, cx] == 0:
+            if 0 <= cy < h and 0 <= cx < w and hud_visible[cy, cx] == 0:
                 valid_dets.append(d)
 
         if not valid_dets:
@@ -1941,24 +2216,58 @@ class DeploymentStrategy:
         safe_y_min = int(SETTINGS.get("attack", {}).get("safe_drop_y_min", self._SAFE_Y_MIN))
         safe_y_max = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", self._SAFE_Y_MAX))
 
-        for d in valid_dets:
-            # Obtener el punto de drop sobre el césped verde exterior con clearance amplio y orientación zonal
-            drop_x, drop_y = self._get_drop_point_on_contour(
-                d.center, green_contour, red_contour=red_contour, extra_margin_px=45.0, zone_name=zone_name
-            )
+        dz_live = None
+        try:
+            from vision.deploy_zone_detector import get_deploy_zone_detector
+            _dz = get_deploy_zone_detector()
+            if _dz and _dz.is_ready():
+                has_valid = (
+                    _dz.has_valid_mask(screen)
+                    if hasattr(_dz, "has_valid_mask")
+                    else (_dz.last_mask is not None and _dz.matches_frame(screen))
+                )
+                if has_valid:
+                    dz_live = _dz
+        except Exception:
+            dz_live = None
 
-            # Verificar si el punto de drop está en zona segura de toque (lejos de HUD y cartas)
-            # Y verificar que no caiga dentro de la zona roja
-            inside_red = False
-            if red_contour is not None and len(red_contour) >= 3:
-                dist_red = cv2.pointPolygonTest(red_contour, (float(drop_x), float(drop_y)), True)
-                inside_red = dist_red > 0.0
+        prev_zone_screen = getattr(self, "_active_zone_screen", None)
+        self._active_zone_screen = screen
+        try:
+            for d in valid_dets:
+                # Obtener el punto de drop sobre el césped verde exterior con clearance amplio y orientación zonal
+                drop_x, drop_y = self._get_drop_point_on_contour(
+                    d.center,
+                    green_contour,
+                    red_contour=red_contour,
+                    extra_margin_px=45.0,
+                    zone_name=zone_name,
+                    all_detections=valid_dets,
+                )
 
-            # Si el drop queda dentro del HUD o dentro de la zona roja, marcar como no alcanzable en esta vista
-            if inside_red or drop_y < safe_y_min or drop_y > safe_y_max or hud_mask[drop_y, drop_x] > 0:
-                unreached_targets.append(d)
-            else:
-                reachable_targets.append((d, (drop_x, drop_y)))
+                # Verificar si el punto de drop está en zona segura de toque (lejos de HUD y cartas)
+                # Y verificar que no caiga dentro de la zona roja ni del área vetada por DeployZoneDetector
+                inside_red = False
+                if red_contour is not None and len(red_contour) >= 3:
+                    dist_red = cv2.pointPolygonTest(red_contour, (float(drop_x), float(drop_y)), True)
+                    inside_red = dist_red > 0.0
+                if not inside_red and dz_live is not None:
+                    if not dz_live.is_point_deployable(drop_x, drop_y, safety_margin_px=8):
+                        proj_x, proj_y = dz_live.find_closest_deployable_point(
+                            drop_x, drop_y, margin_px=20, safe_bounds=(self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
+                        )
+                        if dz_live.is_point_deployable(proj_x, proj_y, safety_margin_px=8):
+                            drop_x, drop_y = proj_x, proj_y
+                        else:
+                            inside_red = True
+
+                # Si el drop queda dentro del HUD o dentro de la zona roja, marcar como no alcanzable en esta vista
+                if inside_red or drop_y < safe_y_min or drop_y > safe_y_max or hud_mask[drop_y, drop_x] > 0:
+                    unreached_targets.append(d)
+                else:
+                    reachable_targets.append((d, (drop_x, drop_y)))
+        finally:
+            self._active_zone_screen = prev_zone_screen
 
         # Ordenar objetivos alcanzables por prioridad de botín para atacar almacenes primero
         loot_priority = {
@@ -2004,7 +2313,7 @@ class DeploymentStrategy:
         if not reachable_targets:
             return 0, unreached_targets
 
-        # 5. Si no se omiten hechizos, lanzar saltos según la zona
+        # 5. Si no se omiten hechizos, lanzar saltos según la zona (con presupuesto y reserva por flancos)
         if not skip_spells:
             storages = [d for d, _ in reachable_targets if "storage" in d.cls_name or d.cls_name == "town_hall"]
             if zone_name == "CENTRO":
@@ -2014,9 +2323,21 @@ class DeploymentStrategy:
                         screen,
                         precomputed_detections=[d for d, _ in reachable_targets],
                         drop_points=centro_drop_points,
+                        unreached_targets=unreached_targets,
+                        unreviewed_flanks=unreviewed_flanks,
+                        zone_name="CENTRO",
                     )
             else:
-                self._deploy_flank_spells(screen, zone_name, reachable_targets, green_contour, safe_y_min, safe_y_max)
+                self._deploy_flank_spells(
+                    screen,
+                    zone_name,
+                    reachable_targets,
+                    green_contour,
+                    safe_y_min,
+                    safe_y_max,
+                    unreviewed_flanks=unreviewed_flanks,
+                    pending_flank_targets=pending_flank_targets,
+                )
 
         safe_bounds = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
 
@@ -2026,8 +2347,14 @@ class DeploymentStrategy:
             if hud_mask[py, px] > 0:
                 return False
             if red_contour is not None and len(red_contour) >= 3:
-                if cv2.pointPolygonTest(red_contour, (float(px), float(py)), True) > 0.0:
+                if cv2.pointPolygonTest(red_contour, (float(px), float(py)), True) > -6.0:
                     return False
+            for det in valid_dets:
+                bx1, by1, bx2, by2 = getattr(det, "bbox_xyxy", (0, 0, -1, -1))
+                if (bx1 - 8) <= px <= (bx2 + 8) and (by1 - 8) <= py <= (by2 + 8):
+                    return False
+            if dz_live is not None and not dz_live.is_point_deployable(px, py, safety_margin_px=8):
+                return False
             return True
 
         # 5.5. Despliegue de Súper Rompemuros para detonar Capa 1 exterior
@@ -2200,10 +2527,45 @@ class DeploymentStrategy:
 
         min_drop_sep = float(SETTINGS.get("attack", {}).get("min_drop_separation_px", 18.0))
         min_burst_sep = float(SETTINGS.get("attack", {}).get("min_burst_tap_separation_px", 5.0))
+        red_push_px = float(SETTINGS.get("attack", {}).get("red_zone_outward_push_px", 45.0))
         zone_drop_history: list[tuple[int, int]] = []
         burst_tap_history: list[tuple[int, int]] = []
 
-        for d, (raw_drop_x, raw_drop_y) in reachable_targets:
+        def _sync_live_goblin_bar(cur_screen: np.ndarray | None) -> int | None:
+            if cur_screen is None or not isinstance(cur_screen, np.ndarray) or cur_screen.size == 0:
+                return None
+            if self.army is None or not hasattr(self.army, "read_goblin_count_in_battle_bar"):
+                return None
+            try:
+                gpos = self._cached_goblin_slot_pos or getattr(getattr(self, "_battle_slots", None), "goblin", None)
+                val = self.army.read_goblin_count_in_battle_bar(cur_screen, goblin_pos=gpos)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    return val
+            except Exception:
+                return None
+            return None
+
+        def _tap_goblin_burst(pt: tuple[int, int], burst_quota: int) -> int:
+            deployed_n = 0
+            for idx_q in range(burst_quota):
+                jx, jy = HumanBehavior.enforce_min_separation(
+                    pt,
+                    previous_points=burst_tap_history[-3:],
+                    min_dist_px=min_burst_sep,
+                    bounds=safe_bounds,
+                    jitter_px=5,
+                    validator=_is_legal_drop,
+                )
+                self._raw_click(jx, jy)
+                burst_tap_history.append((jx, jy))
+                self._troop_inventory["goblins"] -= 1
+                deployed_n += 1
+                if idx_q < burst_quota - 1 and not getattr(self.device, "is_mock", False):
+                    HumanBehavior.burst_tap_delay()
+            return deployed_n
+
+        n_targets = len(reachable_targets)
+        for idx_t, (d, (raw_drop_x, raw_drop_y)) in enumerate(reachable_targets):
             if self._troop_inventory.get("goblins", 0) <= 0:
                 log.info("🛑 [%s] Inventario de duendes agotado (0 restantes). Finalizando despliegue de duendes.", zone_name)
                 break
@@ -2226,30 +2588,111 @@ class DeploymentStrategy:
                 zone_name, d.cls_name, int(d.center[0]), int(d.center[1]), drop_x, drop_y, quota, rem_after
             )
 
-            for idx_q in range(quota):
-                jx, jy = HumanBehavior.enforce_min_separation(
-                    (drop_x, drop_y),
-                    previous_points=burst_tap_history[-3:],
-                    min_dist_px=min_burst_sep,
-                    bounds=safe_bounds,
-                    jitter_px=5,
-                    validator=_is_legal_drop,
-                )
-                self._raw_click(jx, jy)
-                burst_tap_history.append((jx, jy))
-                self._troop_inventory["goblins"] -= 1
-                total_deployed += 1
-                if idx_q < quota - 1 and not getattr(self.device, "is_mock", False):
-                    HumanBehavior.burst_tap_delay()
+            deployed_here = _tap_goblin_burst((drop_x, drop_y), quota)
+            drop_used = (drop_x, drop_y)
+            target_bounced_permanently = False
 
-            deployed_drops_log.append({
-                "zone": zone_name,
-                "building": d.cls_name,
-                "center": (int(d.center[0]), int(d.center[1])),
-                "drop": (drop_x, drop_y),
-                "quota": quota
-            })
+            # Verificar posible rebote en zona roja tras primer impacto, almacenes/TH o último objetivo
+            should_verify_bounce = (
+                self.device is not None
+                and SETTINGS.get("attack", {}).get("verify_red_zone_bounce", True)
+                and (
+                    idx_t == 0
+                    or idx_t == n_targets - 1
+                    or "storage" in d.cls_name
+                    or d.cls_name == "town_hall"
+                    or (idx_t % 3 == 0)
+                )
+            )
+            if should_verify_bounce and deployed_here > 0:
+                post_screen = self.device.screenshot()
+                if isinstance(post_screen, np.ndarray) and post_screen.size > 0:
+                    bounced = self.has_red_zone_warning(post_screen)
+                    live_after = _sync_live_goblin_bar(post_screen)
+                    if not bounced and live_after is not None and live_after > self._troop_inventory.get("goblins", 0):
+                        bounced = True
+                    if bounced:
+                        self._last_red_zone_bounced = True
+                        if live_after is not None and live_after > self._troop_inventory.get("goblins", 0):
+                            self._troop_inventory["goblins"] = live_after
+                        else:
+                            self._troop_inventory["goblins"] += deployed_here
+                        deployed_here = 0
+
+                        log.warning(
+                            "⚠️ [%s] Rebote en ZONA ROJA detectado tras toque (%d, %d) hacia %s! Empujando hacia exterior...",
+                            zone_name, drop_x, drop_y, d.cls_name
+                        )
+                        retry_x, retry_y = self._push_drop_outward(
+                            (drop_x, drop_y),
+                            d.center,
+                            zone_name=zone_name,
+                            push_px=red_push_px,
+                            safe_bounds=safe_bounds,
+                            red_contour=red_contour,
+                            hud_mask=hud_mask,
+                            all_detections=valid_dets,
+                        )
+                        try:
+                            from vision.deploy_zone_detector import get_deploy_zone_detector
+                            _dz_rec = get_deploy_zone_detector()
+                            if _dz_rec and _dz_rec.is_ready():
+                                _dz_rec.predict_mask(post_screen)
+                                if _dz_rec.has_valid_mask(post_screen):
+                                    dz_live = _dz_rec
+                                    if not _dz_rec.is_point_deployable(retry_x, retry_y, safety_margin_px=15):
+                                        retry_x, retry_y = _dz_rec.find_closest_deployable_point(
+                                            retry_x, retry_y, margin_px=25, safe_bounds=safe_bounds
+                                        )
+                        except Exception:
+                            pass
+
+                        self._goblins_currently_active = False
+                        self._ensure_goblins_selected()
+                        retry_quota = min(desired_quota, self._troop_inventory.get("goblins", 0))
+                        if retry_quota > 0 and _is_legal_drop(retry_x, retry_y):
+                            retry_n = _tap_goblin_burst((retry_x, retry_y), retry_quota)
+                            retry_screen = self.device.screenshot()
+                            still_bounced = isinstance(retry_screen, np.ndarray) and retry_screen.size > 0 and self.has_red_zone_warning(retry_screen)
+                            live_retry = _sync_live_goblin_bar(retry_screen) if isinstance(retry_screen, np.ndarray) else None
+                            if still_bounced:
+                                if live_retry is not None and live_retry > self._troop_inventory.get("goblins", 0):
+                                    self._troop_inventory["goblins"] = live_retry
+                                else:
+                                    self._troop_inventory["goblins"] += retry_n
+                                target_bounced_permanently = True
+                                unreached_targets.append(d)
+                                log.warning(
+                                    "⚠️ [%s] Rebote persistente para %s en (%d, %d); preservando %d duendes sin abortar ataque.",
+                                    zone_name, d.cls_name, retry_x, retry_y, self._troop_inventory.get("goblins", 0)
+                                )
+                            else:
+                                deployed_here = retry_n
+                                drop_used = (retry_x, retry_y)
+                                zone_drop_history.append(drop_used)
+                        else:
+                            target_bounced_permanently = True
+                            unreached_targets.append(d)
+
+            total_deployed += deployed_here
+            if not target_bounced_permanently and deployed_here > 0:
+                deployed_drops_log.append({
+                    "zone": zone_name,
+                    "building": d.cls_name,
+                    "center": (int(d.center[0]), int(d.center[1])),
+                    "drop": drop_used,
+                    "quota": deployed_here
+                })
             HumanBehavior.sleep_jittered(0.06, spread=0.33, min_sec=0.04)
+
+        # Resincronizar conteo real si taps previos rebotaron y dejaron tropas vivas en bandeja
+        if self.device is not None and self._troop_inventory.get("goblins", 0) <= 5:
+            end_screen = self.device.screenshot()
+            live_end = _sync_live_goblin_bar(end_screen)
+            if live_end is not None and live_end > self._troop_inventory.get("goblins", 0):
+                log.info("🔄 [%s] Sincronizando duendes remanentes en barra (%d -> %d).", zone_name, self._troop_inventory.get("goblins", 0), live_end)
+                self._troop_inventory["goblins"] = live_end
+                self._last_red_zone_bounced = True
 
         return total_deployed, unreached_targets
 
@@ -2277,11 +2720,23 @@ class DeploymentStrategy:
         self._opened_breaches.clear()
         self._used_jump_points.clear()
         self._heroes_deployed_in_battle = False
+        self._last_red_zone_bounced = False
+        if not getattr(self, "_in_execute_attack", False) and getattr(self, "_battle_start_ts", None) is None:
+            self._battle_start_ts = time.monotonic()
         self._reset_battle_inventory()
+        live_goblin_count = getattr(getattr(self, "_battle_slots", None), "goblin_count", None)
+        if isinstance(live_goblin_count, int) and live_goblin_count > 0:
+            self._troop_inventory["goblins"] = live_goblin_count
+            log.info("🔢 Conteo real de duendes detectado en barra: %d (sobrescribiendo fallback).", live_goblin_count)
         if detections:
             detections = self.filter_detections_by_target_resource(detections)
         log.info("🚀 Iniciando Pipeline de Ataque por Zonas Autónomas (target_resource=%s)...", self.target_resource)
         log.info("📦 Inventario inicial: %s", self._troop_inventory)
+
+        enable_pan = SETTINGS.get("attack", {}).get("enable_camera_pan", True)
+        enable_full_cross_pan = SETTINGS.get("attack", {}).get("enable_full_cross_pan", True)
+        min_unreached = int(SETTINGS.get("attack", {}).get("min_unreached_targets_for_pan", 1))
+        configured_flanks = [f.lower() for f in SETTINGS.get("attack", {}).get("zone_attack_flanks", ["north", "south", "east", "west"])]
 
         # ── FASE 1: VISTA CENTRAL ─────────────────────────────────────────────
         log.info("📍 --- FASE 1: Operando en Zona Central ---")
@@ -2293,22 +2748,18 @@ class DeploymentStrategy:
             precomputed_detections=detections,
             precomputed_green=green_hull,
             precomputed_red=red_contour,
+            unreviewed_flanks=configured_flanks if enable_pan else [],
         )
-
-        enable_pan = SETTINGS.get("attack", {}).get("enable_camera_pan", True)
-        enable_full_cross_pan = SETTINGS.get("attack", {}).get("enable_full_cross_pan", True)
-        min_unreached = int(SETTINGS.get("attack", {}).get("min_unreached_targets_for_pan", 1))
-        configured_flanks = [f.lower() for f in SETTINGS.get("attack", {}).get("zone_attack_flanks", ["north", "south", "east", "west"])]
 
         forced_ns_pan = bool(
             enable_pan
-            and deployed_center == 0
+            and (deployed_center == 0 or getattr(self, "_last_red_zone_bounced", False))
             and self._has_useful_troops_for_flank()
         )
         if forced_ns_pan:
             log.info(
-                "⚠️ [CENTRO] devolvió 0 objetivos válidos bajo target_resource='%s' con inventario útil %s. Forzando paneos y escaneo a Norte y Sur.",
-                self.target_resource,
+                "⚠️ [CENTRO] %s con inventario útil %s. Forzando paneos y escaneo a Norte y Sur.",
+                "sufrió rebote en zona roja" if getattr(self, "_last_red_zone_bounced", False) else f"devolvió 0 objetivos válidos bajo target_resource='{self.target_resource}'",
                 self._troop_inventory,
             )
 
@@ -2316,10 +2767,15 @@ class DeploymentStrategy:
 
         if should_pan:
             # Evaluar objetivos inalcanzables en los 4 cuadrantes
-            unreached_north = [d for d in unreached if d.center[1] < 450]
-            unreached_south = [d for d in unreached if d.center[1] >= 450]
-            unreached_east = [d for d in unreached if d.center[0] >= 1350]
-            unreached_west = [d for d in unreached if d.center[0] < 1100]
+            flank_buckets = jump_planner.classify_unreached_by_flank(unreached)
+            unreached_north = flank_buckets["north"]
+            unreached_south = flank_buckets["south"]
+            unreached_east = flank_buckets["east"]
+            unreached_west = flank_buckets["west"]
+
+            will_visit_south = ("south" in configured_flanks and (enable_full_cross_pan or bool(unreached_south))) or forced_ns_pan
+            will_visit_east = "east" in configured_flanks and (enable_full_cross_pan or bool(unreached_east))
+            will_visit_west = "west" in configured_flanks and (enable_full_cross_pan or bool(unreached_west))
 
             # ── FASE 2: FLANCO NORTE ──────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
@@ -2332,6 +2788,11 @@ class DeploymentStrategy:
                 else:
                     desc_north = "Barrido Completo 4 Cuadrantes"
                 log.info("📍 --- FASE 2: Paneo hacia Flanco Norte (%s) ---", desc_north)
+                rem_after_north = [
+                    f for f, active in (("south", will_visit_south), ("east", will_visit_east), ("west", will_visit_west))
+                    if active
+                ]
+                pending_after_north = list(unreached_south) + list(unreached_east) + list(unreached_west)
                 # Paneo hacia Flanco Norte
                 self._pan_flank("north")
                 self._wait_after_pan(fallback_sec=0.50)
@@ -2339,7 +2800,9 @@ class DeploymentStrategy:
                     self._execute_single_zone_quota_deploy(
                         zone_name="NORTE",
                         deployed_drops_log=deployed_drops_log,
-                        skip_spells=False
+                        skip_spells=False,
+                        unreviewed_flanks=rem_after_north,
+                        pending_flank_targets=pending_after_north,
                     )
                 finally:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
@@ -2350,7 +2813,7 @@ class DeploymentStrategy:
             # ── FASE 3: FLANCO SUR ───────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
-            elif ("south" in configured_flanks and (enable_full_cross_pan or unreached_south)) or forced_ns_pan:
+            elif will_visit_south:
                 if unreached_south:
                     desc_south = f"{len(unreached_south)} objetivos pendientes"
                 elif forced_ns_pan:
@@ -2358,13 +2821,17 @@ class DeploymentStrategy:
                 else:
                     desc_south = "Barrido Completo 4 Cuadrantes"
                 log.info("📍 --- FASE 3: Paneo hacia Flanco Sur (%s) ---", desc_south)
+                rem_after_south = [f for f, active in (("east", will_visit_east), ("west", will_visit_west)) if active]
+                pending_after_south = list(unreached_east) + list(unreached_west)
                 self._pan_flank("south")
                 self._wait_after_pan(fallback_sec=0.50)
                 try:
                     self._execute_single_zone_quota_deploy(
                         zone_name="SUR",
                         deployed_drops_log=deployed_drops_log,
-                        skip_spells=False
+                        skip_spells=False,
+                        unreviewed_flanks=rem_after_south,
+                        pending_flank_targets=pending_after_south,
                     )
                 finally:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
@@ -2379,16 +2846,19 @@ class DeploymentStrategy:
             # ── FASE 4: FLANCO ESTE ──────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
-            elif "east" in configured_flanks and (enable_full_cross_pan or unreached_east):
+            elif will_visit_east:
                 desc_east = f"{len(unreached_east)} objetivos pendientes" if unreached_east else "Barrido Completo 4 Cuadrantes"
                 log.info("📍 --- FASE 4: Paneo hacia Flanco Este (%s) ---", desc_east)
+                rem_after_east = ["west"] if will_visit_west else []
                 self._pan_flank("east")
                 self._wait_after_pan(fallback_sec=0.50)
                 try:
                     self._execute_single_zone_quota_deploy(
                         zone_name="ESTE",
                         deployed_drops_log=deployed_drops_log,
-                        skip_spells=False
+                        skip_spells=False,
+                        unreviewed_flanks=rem_after_east,
+                        pending_flank_targets=list(unreached_west),
                     )
                 finally:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
@@ -2399,7 +2869,7 @@ class DeploymentStrategy:
             # ── FASE 5: FLANCO OESTE ─────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
-            elif "west" in configured_flanks and (enable_full_cross_pan or unreached_west):
+            elif will_visit_west:
                 desc_west = f"{len(unreached_west)} objetivos pendientes" if unreached_west else "Barrido Completo 4 Cuadrantes"
                 log.info("📍 --- FASE 5: Paneo hacia Flanco Oeste (%s) ---", desc_west)
                 self._pan_flank("west")
@@ -2408,7 +2878,9 @@ class DeploymentStrategy:
                     self._execute_single_zone_quota_deploy(
                         zone_name="OESTE",
                         deployed_drops_log=deployed_drops_log,
-                        skip_spells=False
+                        skip_spells=False,
+                        unreviewed_flanks=[],
+                        pending_flank_targets=[],
                     )
                 finally:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
@@ -2468,11 +2940,21 @@ class DeploymentStrategy:
     def execute_attack(self) -> bool:
         log.info("Iniciando despliegue de ataque con ritmo pausado y seguro...")
 
-        # Reinicio de estado de batalla para caché de ranuras y objetivos
+        # Reinicio de estado de batalla para caché de ranuras, cronómetro y objetivos
         self._cached_goblin_slot_pos = None
         self._goblins_currently_active = False
         self._pending_extreme_targets = []
+        self._last_red_zone_bounced = False
+        self._in_execute_attack = True
+        self._battle_start_ts = time.monotonic()
         self._reset_battle_inventory()
+
+        try:
+            return self._execute_attack_body()
+        finally:
+            self._in_execute_attack = False
+
+    def _execute_attack_body(self) -> bool:
 
         # 1. Reconocimiento y análisis completo de la aldea antes de soltar hechizos o tropas
         screen_centered, detections, green_hull = self._survey_and_analyze_village()

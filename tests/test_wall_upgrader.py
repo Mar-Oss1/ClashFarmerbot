@@ -819,6 +819,192 @@ class TestLedgerDynamicIntegration(unittest.TestCase):
             self.assertEqual(res, "gold")
 
 
+class TestWallUpgraderBatchRangeAndSpeed(unittest.TestCase):
+    """Pruebas unitarias de ampliación de rango configurable por pasada/ciclo y cadencia controlada."""
+
+    def setUp(self):
+        self.mock_device = MagicMock()
+        self.mock_device.width = 2400
+        self.mock_device.height = 1080
+        self.mock_device.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.mock_vision = MagicMock()
+        self.upgrader = WallUpgrader(self.mock_device, self.mock_vision)
+
+        self._patch_sleep = patch("time.sleep", return_value=None)
+        self._patch_sleep.start()
+
+    def tearDown(self):
+        self._patch_sleep.stop()
+
+    def _configure_standard_wall_ui(self, add_wall_missing_after_calls=None):
+        add_calls = {"count": 0}
+
+        def _find_tpl(screen, tpl, threshold=None, zona=None):
+            if "build_btn" in tpl:
+                return (2250, 950)
+            if "build_filter_btn" in tpl:
+                return (2100, 120)
+            if "wall_row" in tpl:
+                return (1800, 420)
+            if "add_wall_1" in tpl:
+                add_calls["count"] += 1
+                if add_wall_missing_after_calls is not None and add_calls["count"] > add_wall_missing_after_calls:
+                    return None
+                return (835, 848)
+            if "remove_wall_1" in tpl:
+                return (418, 850)
+            if "dialog_confirm" in tpl:
+                return (1200, 540)
+            return None
+
+        self.mock_vision.find_template.side_effect = _find_tpl
+        self.mock_vision.wait_for_template.side_effect = lambda fn, tpl, timeout=None, threshold=None, zona=None, **kw: (
+            (1500, 380) if "filter_elixir_off" in tpl
+            else (1500, 450) if "filter_perm_off" in tpl
+            else (1100, 850) if "upgrade_more" in tpl
+            else None
+        )
+
+    def test_resolve_limits_from_settings_with_upper_cap(self):
+        """Verifica que resolve_max_walls_per_pass respeta config, upper_limit y presupuesto."""
+        with patch("core.wall_upgrader.SETTINGS", {
+            "economy": {
+                "wall_max_upgrades_per_pass": 32,
+                "wall_max_upgrades_upper_limit": 45,
+                "wall_max_upgrades_per_cycle": 80,
+                "wall_max_passes_per_resource": 3,
+            }
+        }):
+            self.assertEqual(self.upgrader.resolve_max_walls_per_pass(), 32)
+            # Solicitud explícita que supera upper_limit debe acotarse al tope seguro
+            self.assertEqual(self.upgrader.resolve_max_walls_per_pass(max_walls=120), 45)
+            # Nivel 11->12 cuesta 1M: con 12M de saldo ajusta el tope a 12
+            self.assertEqual(
+                self.upgrader.resolve_max_walls_per_pass(available_rss=12_000_000, resource_type="elixir", source_level=11),
+                12,
+            )
+            self.assertEqual(self.upgrader.resolve_max_walls_per_cycle(), 80)
+            self.assertEqual(self.upgrader.resolve_max_passes_per_resource(), 3)
+
+    def test_upgrade_wall_mid_level_11_12_upgrades_more_than_5_per_pass(self):
+        """Con niveles medios (11->12) y saldo disponible, supera el antiguo límite de 5 por pasada."""
+        self._configure_standard_wall_ui()
+        # Permitir 18 muros costeables antes de ponerse en rojo en el 19
+        afford_seq = [True] * 18 + [False]
+
+        with patch("core.wall_upgrader.SETTINGS", {
+            "economy": {
+                "wall_max_upgrades_per_pass": 25,
+                "wall_max_upgrades_upper_limit": 60,
+            }
+        }), patch.object(self.upgrader, "_is_cost_affordable", side_effect=afford_seq + [True]), \
+             patch.object(self.upgrader, "_find_upgrade_buttons_left_to_right", return_value=[(1030, 842), (1240, 840)]):
+            success = self.upgrader.upgrade_wall("elixir", source_level=11, target_level=12)
+
+        self.assertTrue(success)
+        self.assertEqual(self.upgrader.last_upgraded_count, 18)
+        self.assertEqual(self.upgrader.last_stop_reason, "insufficient_resources")
+        add_taps = [c for c in self.mock_device.tap.call_args_list if c.args == (835, 848)]
+        remove_taps = [c for c in self.mock_device.tap.call_args_list if c.args == (418, 850)]
+        self.assertEqual(len(add_taps), 18, "Debe intentar hasta el muro 19 que marca rojo")
+        self.assertEqual(len(remove_taps), 1, "Debe retroceder una vez con -1 al detectar rojo")
+
+    def test_upgrade_wall_stops_when_add_button_disappears(self):
+        """Si el botón '+1' desaparece tras completar la fila (p. ej. 4 muros), detiene sin taps ciegos."""
+        # 1a detección inicial + 2 verificaciones tras +1 -> en la 3a verificación (+1 tap #3 -> 4 muros) desaparece
+        self._configure_standard_wall_ui(add_wall_missing_after_calls=3)
+
+        with patch("core.wall_upgrader.SETTINGS", {
+            "economy": {
+                "wall_max_upgrades_per_pass": 25,
+                "wall_max_upgrades_upper_limit": 60,
+            }
+        }), patch.object(self.upgrader, "_is_cost_affordable", return_value=True), \
+             patch.object(self.upgrader, "_find_upgrade_buttons_left_to_right", return_value=[(1030, 842), (1240, 840)]):
+            success = self.upgrader.upgrade_wall("gold", source_level=10, target_level=11)
+
+        self.assertTrue(success)
+        self.assertEqual(self.upgrader.last_upgraded_count, 4)
+        self.assertEqual(self.upgrader.last_stop_reason, "add_button_exhausted")
+        add_taps = [c for c in self.mock_device.tap.call_args_list if c.args == (835, 848)]
+        self.assertEqual(len(add_taps), 3)
+
+    def test_upgrade_walls_sequence_multi_pass_respects_cycle_limit_and_cost_cut(self):
+        """upgrade_walls_sequence encadena pasadas si una fila termina antes del tope de ciclo y para al rojo."""
+        mock_side_state = {"pass": 0}
+
+        def _fake_upgrade_wall(resource_type, max_walls=None, source_level=None, target_level=None):
+            mock_side_state["pass"] += 1
+            if mock_side_state["pass"] == 1:
+                self.upgrader.last_upgraded_count = 12
+                self.upgrader.last_stop_reason = "add_button_exhausted"
+                return True
+            self.upgrader.last_upgraded_count = min(max_walls, 10)
+            self.upgrader.last_stop_reason = "insufficient_resources"
+            return True
+
+        with patch("core.wall_upgrader.SETTINGS", {
+            "economy": {
+                "wall_max_upgrades_per_pass": 15,
+                "wall_max_upgrades_per_cycle": 30,
+                "wall_max_passes_per_resource": 3,
+                "wall_max_upgrades_upper_limit": 60,
+            }
+        }), patch.object(self.upgrader, "upgrade_wall", side_effect=_fake_upgrade_wall) as mock_upg:
+            results = self.upgrader.upgrade_walls_sequence(resources=["gold"])
+
+        self.assertEqual(results, {"gold": True})
+        self.assertEqual(mock_upg.call_count, 2, "Debe ejecutar 2a pasada porque la 1a agotó fila y aún quedaba presupuesto de ciclo")
+        self.assertEqual(mock_upg.call_args_list[0].kwargs["max_walls"], 15)
+        self.assertEqual(mock_upg.call_args_list[1].kwargs["max_walls"], 15)
+
+    def test_controlled_click_cadence_uses_configured_delays_and_safe_floor(self):
+        """La cadencia entre clics usa sleep_jittered acotado sin reaction_delay lento ni esperas nulas."""
+        self._configure_standard_wall_ui()
+        recorded_bases = []
+
+        def _fake_jittered(base_sec, spread=0.15, min_sec=0.02, max_delta=0.5):
+            recorded_bases.append((base_sec, min_sec))
+            return base_sec
+
+        with patch("core.wall_upgrader.SETTINGS", {
+            "economy": {
+                "wall_max_upgrades_per_pass": 4,
+                "wall_click_delay_sec": 0.0,       # Debe elevarse al piso mínimo seguro (>= 0.04/0.05)
+                "wall_add_tap_delay_sec": 0.01,    # Debe elevarse al piso mínimo seguro (>= 0.04)
+                "wall_add_settle_sec": 0.02,       # Debe elevarse al piso mínimo seguro (>= 0.12)
+                "wall_ui_settle_sec": 0.05,        # Debe elevarse al piso mínimo seguro (>= 0.20)
+                "wall_confirm_settle_sec": 0.10,   # Debe elevarse al piso mínimo seguro (>= 0.25)
+            }
+        }), patch("core.wall_upgrader.HumanBehavior.reaction_delay", side_effect=AssertionError("No debe usar reaction_delay lento")), \
+             patch("core.wall_upgrader.HumanBehavior.sleep_jittered", side_effect=_fake_jittered), \
+             patch.object(self.upgrader, "_is_cost_affordable", return_value=True), \
+             patch.object(self.upgrader, "_find_upgrade_buttons_left_to_right", return_value=[(1030, 842), (1240, 840)]):
+            success = self.upgrader.upgrade_wall("elixir", source_level=11, target_level=12)
+
+        self.assertTrue(success)
+        self.assertEqual(self.upgrader.last_upgraded_count, 4)
+        self.assertGreater(len(recorded_bases), 0)
+        for base_sec, min_sec in recorded_bases:
+            self.assertGreaterEqual(base_sec, min_sec, "Ninguna pausa puede caer debajo del piso mínimo seguro")
+            self.assertGreaterEqual(min_sec, 0.04, "El piso mínimo seguro debe proteger contra clics perdidos")
+
+    def test_cost_red_after_minus_one_aborts_safely(self):
+        """Si tras retroceder (-1) el costo sigue en rojo, aborta limpiamente sin pulsar Upgrade."""
+        self._configure_standard_wall_ui()
+        # 1 muro blanco, 2o muro rojo, verificación tras -1 sigue rojo -> aborta sin pulsar target_pos ni confirm
+        with patch.object(self.upgrader, "_is_cost_affordable", side_effect=[True, False, False]), \
+             patch.object(self.upgrader, "_find_upgrade_buttons_left_to_right", return_value=[(1030, 842), (1240, 840)]):
+            success = self.upgrader.upgrade_wall("elixir", max_walls=5, source_level=12, target_level=13)
+
+        self.assertFalse(success)
+        self.assertEqual(self.upgrader.last_stop_reason, "unaffordable")
+        confirm_taps = [c for c in self.mock_device.tap.call_args_list if c.args == (1200, 540)]
+        upgrade_taps = [c for c in self.mock_device.tap.call_args_list if c.args == (1240, 840)]
+        self.assertEqual(len(upgrade_taps), 0)
+        self.assertEqual(len(confirm_taps), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

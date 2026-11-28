@@ -221,6 +221,39 @@ class TestVisionPerformance(unittest.TestCase):
         self.assertEqual(loot.get("elixir"), 446658)
         self.assertEqual(loot.get("dark_elixir"), 10914)
 
+    def test_07_read_own_resources_long_number_and_yellow_bar_no_truncation(self):
+        """Verifica que own_resources lea 7 dígitos (ej. 4,444,107) sobre barra amarilla y brillo medio sin truncar."""
+        v = Vision()
+        reader = ResourceReader(v)
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+
+        ry1, ry2, rx1, rx2 = reader.own_rois["gold"]
+        y1, y2, x1, x2 = int(ry1 * 1080), int(ry2 * 1080), int(rx1 * 2400), int(rx2 * 2400)
+        # Simular barra amarilla de progreso cubriendo la mitad derecha detrás de '107'
+        screen[y1:y2, (x1 + x2) // 2:x2] = (20, 180, 210)
+
+        cur_x = x1 + 20
+        cur_y = y1 + 12
+        for ch in "4 444 107":
+            if ch == " ":
+                cur_x += 12  # Espacio de miles ligeramente amplio
+                continue
+            tpl_gray, _ = v._load_template(f"assets/digits/{ch}.png")
+            th, tw = tpl_gray.shape[:2]
+            bin_tpl = reader._binarize_digits(tpl_gray)
+            patch = screen[cur_y:cur_y + th, cur_x:cur_x + tw]
+            # Brillo medio (~160) como en transiciones o overlays
+            patch[bin_tpl > 0] = (160, 160, 160)
+            cur_x += tw + 1
+
+        own = reader.read_own_resources(screen)
+        self.assertEqual(own.get("gold"), 4444107)
+
+        fail_sample = os.path.join(PROJECT_ROOT, "logs", "fails", "1795390125319_own_gold_raw.png")
+        if os.path.exists(fail_sample):
+            roi_img = cv2.imread(fail_sample)
+            self.assertEqual(reader._read_number_from_roi(roi_img, key="own_gold"), 5747681)
+
 
 if __name__ == "__main__":
     unittest.main()

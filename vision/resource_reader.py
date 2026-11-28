@@ -29,17 +29,27 @@ class ResourceReader:
         self.last_tooltip_box: tuple[int, int, int, int] | None = None
 
     @classmethod
-    def _binarize_digits(cls, img: np.ndarray, adaptive: bool = False) -> np.ndarray:
+    def _binarize_digits(cls, img: np.ndarray, adaptive: bool = False, allow_yellow: bool = True) -> np.ndarray:
         if img.ndim == 3:
             hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-            white_mask = (hsv[:, :, 1] <= 65) & (hsv[:, :, 2] >= 185)
-            yellow_mask = (
-                (hsv[:, :, 0] >= 14)
-                & (hsv[:, :, 0] <= 40)
-                & (hsv[:, :, 1] >= 75)
-                & (hsv[:, :, 2] >= 185)
-            )
-            return np.where(white_mask | yellow_mask, 255, 0).astype(np.uint8)
+            if allow_yellow:
+                white_mask = (hsv[:, :, 1] <= 65) & (hsv[:, :, 2] >= 185)
+                yellow_mask = (
+                    (hsv[:, :, 0] >= 14)
+                    & (hsv[:, :, 0] <= 40)
+                    & (hsv[:, :, 1] >= 75)
+                    & (hsv[:, :, 2] >= 185)
+                )
+                return np.where(white_mask | yellow_mask, 255, 0).astype(np.uint8)
+
+            # Para recursos propios / tooltips (dígitos blancos/grises sobre barras de color):
+            # no activar yellow_mask y adaptar el umbral V si hay fade o menor brillo.
+            low_s = hsv[:, :, 1] <= 90
+            thr = 185
+            if adaptive and np.any(low_s):
+                peak = float(np.percentile(hsv[:, :, 2][low_s], 99))
+                thr = int(np.clip(peak * 0.72, 100, 185))
+            return np.where(low_s & (hsv[:, :, 2] >= thr), 255, 0).astype(np.uint8)
 
         # Si ya es escala de grises (2D)
         thr = 190
@@ -188,9 +198,6 @@ class ResourceReader:
             log.debug("Error en rotación de logs/fails/: %s", e_rot)
 
     def _read_number_from_roi(self, roi_img: np.ndarray, key: str = "") -> int | None:
-        roi_bin = self._binarize_digits(roi_img, adaptive=True)
-        roi_bin = cv2.copyMakeBorder(roi_bin, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=0)
-
         cat = "general"
         if "tooltip" in key:
             cat = "tooltip"
@@ -199,12 +206,20 @@ class ResourceReader:
         elif "own" in key:
             cat = "own"
 
+        allow_yellow = cat not in {"own", "tooltip"}
+        apply_trailing_truncate = cat == "enemy"
+
+        roi_bin = self._binarize_digits(roi_img, adaptive=True, allow_yellow=allow_yellow)
+        roi_bin = cv2.copyMakeBorder(roi_bin, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=0)
+
+        def _postprocess(dets: list[tuple[int, int, int, float]]) -> list[tuple[int, int, int, float]]:
+            return self._truncate_trailing_detections(dets) if apply_trailing_truncate else dets
+
         # 1. Probar primero la escala preferida si ya se conoce para esta categoría
         pref_scale = self._preferred_scale.get(cat)
         if pref_scale is not None:
             cands_pref = self._candidates(roi_bin, floor=0.74, bank=self._get_bank_for_scale(pref_scale))
-            dets_pref = self._nms(cands_pref, thr=0.74)
-            dets_pref = self._truncate_trailing_detections(dets_pref)
+            dets_pref = _postprocess(self._nms(cands_pref, thr=0.74))
             if self._valid_grouping(dets_pref):
                 return int("".join(str(d[1]) for d in dets_pref))
 
@@ -218,8 +233,7 @@ class ResourceReader:
             if not cands_s:
                 continue
             for thr in (0.80, 0.74, 0.68, 0.65):
-                dets_s = self._nms(cands_s, thr)
-                dets_s = self._truncate_trailing_detections(dets_s)
+                dets_s = _postprocess(self._nms(cands_s, thr))
                 if self._valid_grouping(dets_s):
                     avg_score = float(np.mean([d[3] for d in dets_s]))
                     metric = (len(dets_s), avg_score)
@@ -239,8 +253,7 @@ class ResourceReader:
         best_global_metric = (-1, -1.0)
         best_global_val = None
         for thr in (0.80, 0.74, 0.68, 0.65):
-            dets = self._nms(cands_global, thr)
-            dets = self._truncate_trailing_detections(dets)
+            dets = _postprocess(self._nms(cands_global, thr))
             if self._valid_grouping(dets):
                 avg_score = float(np.mean([d[3] for d in dets]))
                 metric = (len(dets), avg_score)

@@ -456,6 +456,32 @@ class TestWallCompartmentsIntegration(unittest.TestCase):
             self.assertEqual(res.initial_cost, 1.0)
             self.assertEqual(res.final_cost, 0.0)
 
+    def test_wall_seg_preserves_southern_walls_between_751_and_887(self):
+        """WallSegDetector conserva muros entre y=751..887 para evitar fugas mientras drops siguen bloqueando y>750."""
+        from vision.hud import get_battle_hud_mask
+
+        mock_session = MagicMock()
+        mock_input = MagicMock()
+        mock_input.name = "input"
+        mock_input.shape = [1, 3, 352, 768]
+        mock_session.get_inputs.return_value = [mock_input]
+        mock_session.get_outputs.return_value = [MagicMock(name="output")]
+
+        logits = np.full((1, 1, 352, 768), 5.0, dtype=np.float32)
+        mock_session.run.return_value = [logits]
+
+        with patch("os.path.exists", return_value=True), \
+             patch("onnxruntime.InferenceSession", return_value=mock_session), \
+             patch("vision.deploy_zone_detector.get_deploy_zone_detector", return_value=None):
+            det = WallSegDetector(model_path="models/wall_seg.onnx", conf_thresh=0.5)
+            frame_bgr = np.zeros((1080, 2400, 3), dtype=np.uint8)
+            deploy_mask = np.ones((1080, 2400), dtype=np.uint8)
+            wall_mask = det.predict(frame_bgr, deploy_zone_mask=deploy_mask)
+
+        self.assertEqual(wall_mask[790, 1200], 255)
+        self.assertEqual(wall_mask[920, 1200], 0)
+        self.assertEqual(get_battle_hud_mask(1080, 2400, include_drop_safe_strip=True)[790, 1200], 255)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -481,13 +481,14 @@ class TestWallUpgraderSequenceAndNoWalls(unittest.TestCase):
         mock_vis = MagicMock()
         upgrader = WallUpgrader(mock_dev, mock_vis)
 
+        expected_pass_limit = upgrader.resolve_max_walls_per_pass()
         with patch.object(upgrader, "upgrade_wall", side_effect=[True, True]) as mock_upg:
             results = upgrader.upgrade_walls_sequence(["elixir", "gold"])
 
         self.assertEqual(results, {"elixir": True, "gold": True})
         self.assertEqual(mock_upg.call_count, 2)
-        mock_upg.assert_any_call(resource_type="elixir", max_walls=5, source_level=None, target_level=None)
-        mock_upg.assert_any_call(resource_type="gold", max_walls=5, source_level=None, target_level=None)
+        mock_upg.assert_any_call(resource_type="elixir", max_walls=expected_pass_limit, source_level=None, target_level=None)
+        mock_upg.assert_any_call(resource_type="gold", max_walls=expected_pass_limit, source_level=None, target_level=None)
 
     def test_no_walls_pending_logs_and_returns_false_safely(self):
         """Verifica que si no hay muros pendientes, se cierre el menú y retorne False sin error."""

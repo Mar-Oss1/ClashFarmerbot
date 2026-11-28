@@ -50,6 +50,13 @@ class TestConfigValidation(unittest.TestCase):
         warnings3 = validate_settings(bad_settings3)
         self.assertTrue(any("safe_drop_y_min" in w for w in warnings3))
 
+        # 4. Límites de mejora de muros incoherentes
+        bad_settings4 = copy.deepcopy(self.valid_settings)
+        bad_settings4["economy"]["wall_max_upgrades_per_pass"] = 30
+        bad_settings4["economy"]["wall_max_upgrades_per_cycle"] = 10
+        warnings4 = validate_settings(bad_settings4)
+        self.assertTrue(any("wall_max_upgrades_per_cycle" in w for w in warnings4))
+
     def test_missing_onnx_model_reported_as_warning(self):
         """Verifica que un archivo .onnx inexistente se reporta como advertencia sin abortar."""
         bad_settings = copy.deepcopy(self.valid_settings)

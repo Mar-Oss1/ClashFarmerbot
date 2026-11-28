@@ -463,18 +463,36 @@ class ClashStateMachine:
                 min_combat_sec = edrag_cfg.get("min_combat_duration_before_stagnation_sec", 12.0)
                 target_destruction_pct = edrag_cfg.get("target_destruction_percent", 70)
 
+                cur_atk = self.ledger.attacks_completed + 1
+                import os, cv2
+                os.makedirs("logs/runs", exist_ok=True)
+
+                # Si la estrategia ya activó salida anticipada (meta cumplida / fin / estancamiento durante oleadas)
+                if getattr(self.edrag_deployer, "_early_exit_triggered", False):
+                    allow_early = bool(getattr(self.edrag_deployer, "_allow_early_surrender", True))
+                    log.info(
+                        "⚡ Salida ágil heredada de EDragStrategy (%s). Cerrando batalla de inmediato...",
+                        getattr(self.edrag_deployer, "_early_exit_reason", "early_exit"),
+                    )
+                    s_end = self.device.screenshot()
+                    if s_end is not None:
+                        save_debug_image_async(f"logs/runs/battle_end_edrag_atk{cur_atk}.png", s_end)
+                    self.finish_battle_sequence(allow_surrender=allow_early)
+                    self.state = BotState.COLLECTING_LOOT
+                    return
+
+                deploy_start_ts = getattr(self.edrag_deployer, "_combat_deploy_start_ts", None)
+                t0 = float(deploy_start_ts) if isinstance(deploy_start_ts, (int, float)) else time.monotonic()
+
                 log.info(
                     "🐉 Esperando combate E-Drag (máx %ds, meta %d%%, timeout estancamiento %.1fs tras %.1fs o Return Home natural)...",
                     max_sec, target_destruction_pct, stagnation_timeout, min_combat_sec
                 )
-                t0 = time.monotonic()
-                cur_atk = self.ledger.attacks_completed + 1
-                import os, cv2
-                os.makedirs("logs/runs", exist_ok=True)
                 last_snap = 0.0
 
-                last_damage: int | None = None
-                last_damage_increase_time = t0
+                last_damage: int | None = getattr(self.edrag_deployer, "_last_damage_pct", None)
+                inc_ts = getattr(self.edrag_deployer, "_last_damage_increase_ts", None)
+                last_damage_increase_time = float(inc_ts) if isinstance(inc_ts, (int, float)) else t0
                 early_exit_triggered = False
 
                 while time.monotonic() - t0 < max_sec:

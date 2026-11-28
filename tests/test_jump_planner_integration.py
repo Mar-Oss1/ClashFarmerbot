@@ -18,6 +18,8 @@ from attack.jump_planner import (
     _compute_cluster_intersection_jump_targets,
     _compute_legacy_quadrant_jump_targets,
     compute_canonical_diamond_drop,
+    compute_zone_jump_budget,
+    adjust_jump_point_geometry,
 )
 from vision.village_analyzer import VillageScene, VillageAnalyzer
 from attack.deployment_strategy import DeploymentStrategy
@@ -296,6 +298,210 @@ class TestJumpPlannerIntegration(unittest.TestCase):
         self.assertIs(scene.screen, self.screen)
         np.testing.assert_array_equal(scene.red_contour, fake_red)
         np.testing.assert_array_equal(scene.green_contour, fake_green)
+
+    @patch("attack.jump_planner.find_wall_crossings", return_value=[(1560, 480)])
+    @patch("vision.wall_compartments.optimize_jumps")
+    def test_supplement_jumps_adds_real_wall_crossings_for_uncovered_closed_targets(self, mock_opt, mock_crossings):
+        """Si optimize_jumps deja compartimentos cerrados sin cobertura, suplementa con cruces reales de muro."""
+        mock_opt.return_value = MagicMock(
+            jumps=[(1050, 600, 2.0)],
+            debug_overlay=None,
+        )
+
+        dets = [
+            Detection(cls_name="storage_dark", confidence=0.95, bbox_xyxy=(1060, 560, 1120, 620), center=(1090, 590)),
+            Detection(cls_name="storage_gold", confidence=0.94, bbox_xyxy=(1470, 380, 1530, 440), center=(1500, 410)),
+        ]
+        test_settings = dict(SETTINGS)
+        test_settings["attack"] = dict(SETTINGS.get("attack", {}))
+        test_settings["attack"]["jump_placement"] = "compartments"
+        test_settings["attack"]["max_jumps"] = 4
+
+        with patch.dict(ds_mod.SETTINGS, test_settings):
+            targets = compute_adaptive_jump_targets_from_detections(
+                dets, (self.w, self.h), screen=self.screen
+            )
+
+        self.assertEqual(targets, [(1050, 600), (1560, 480)])
+        mock_crossings.assert_called()
+        self.assertLessEqual(float(SETTINGS["attack"]["jump_optimizer"]["min_marginal_gain"]), 0.25)
+        self.assertGreaterEqual(float(SETTINGS["attack"]["jump_optimizer"]["time_budget_sec"]), 0.45)
+
+    def test_zone_jump_budget_reserves_for_target_resource_filtered_flanks(self):
+        """Reserva saltos únicamente para flancos pendientes con objetivos válidos filtrados por target_resource."""
+        unreached = [
+            Detection("storage_gold", 0.94, (1150, 150, 1210, 210), (1180, 180)),    # NORTE
+            Detection("storage_elixir", 0.92, (1150, 770, 1210, 830), (1180, 800)),  # SUR
+        ]
+
+        # Con target_resource='gold', solo NORTE tiene objetivo válido -> reserva 1 (presupuesto 2 de 3)
+        budget_gold = compute_zone_jump_budget(
+            zone_name="CENTRO",
+            available_jumps=3,
+            unreached_targets=unreached,
+            remaining_battle_sec=140.0,
+            target_resource="gold",
+            include_town_hall=False,
+            enable_pan=True,
+            enable_full_cross_pan=False,
+            configured_flanks=["north", "south"],
+        )
+        self.assertEqual(budget_gold, 2)
+
+        # Con target_resource='all', tanto NORTE como SUR tienen objetivo válido -> reserva 2 (presupuesto 1 de 3)
+        budget_all = compute_zone_jump_budget(
+            zone_name="CENTRO",
+            available_jumps=3,
+            unreached_targets=unreached,
+            remaining_battle_sec=140.0,
+            target_resource="all",
+            include_town_hall=False,
+            enable_pan=True,
+            enable_full_cross_pan=False,
+            configured_flanks=["north", "south"],
+        )
+        self.assertEqual(budget_all, 1)
+
+        # Con enable_pan=False no reserva saltos para flancos
+        budget_no_pan = compute_zone_jump_budget(
+            zone_name="CENTRO",
+            available_jumps=4,
+            unreached_targets=unreached,
+            remaining_battle_sec=140.0,
+            target_resource="all",
+            enable_pan=False,
+        )
+        self.assertEqual(budget_no_pan, 4)
+
+    def test_zone_jump_budget_stops_late_jumps_on_low_remaining_time_or_zero_goblins(self):
+        """Frena el lanzamiento de saltos tardíos si queda poco margen temporal o sin duendes útiles."""
+        self.assertEqual(
+            compute_zone_jump_budget(
+                zone_name="CENTRO",
+                available_jumps=3,
+                remaining_battle_sec=12.0,
+            ),
+            0,
+        )
+        self.assertEqual(
+            compute_zone_jump_budget(
+                zone_name="NORTE",
+                available_jumps=2,
+                remaining_battle_sec=20.0,
+            ),
+            0,
+        )
+        self.assertEqual(
+            compute_zone_jump_budget(
+                zone_name="CENTRO",
+                available_jumps=3,
+                remaining_battle_sec=120.0,
+                available_goblins=0,
+            ),
+            0,
+        )
+
+    def test_adjust_jump_point_geometry_shifts_inward_upward_and_respects_center_veto(self):
+        """Desplaza el punto de salto hacia el interior/arriba con acotamiento y bloquea y > 750 en CENTRO."""
+        # 1. Desplazamientos extremos deben quedar acotados por max_inward_shift_px / max_upward_shift_px
+        jx, jy = adjust_jump_point_geometry(
+            (1700, 500),
+            village_center=(1220, 500),
+            screen_size=(2400, 1080),
+            zone_name="CENTRO",
+            inward_shift_px=120.0,
+            upward_shift_px=120.0,
+        )
+        self.assertLess(jx, 1700)
+        self.assertLess(jy, 500)
+        self.assertGreaterEqual(jx, 1700 - 24 - 1)
+        self.assertGreaterEqual(jy, 500 - 16 - 1)
+
+        # 2. Punto en franja inferior vetada (y > 750 en CENTRO) debe desplazarse y validarse a y <= 750
+        vx, vy = adjust_jump_point_geometry(
+            (1220, 790),
+            village_center=(1220, 500),
+            screen_size=(2400, 1080),
+            zone_name="CENTRO",
+        )
+        self.assertTrue(120 <= vx <= 2280)
+        self.assertTrue(140 <= vy <= 750)
+
+    @patch("attack.jump_planner.find_wall_crossings")
+    def test_filter_and_relocate_peripheral_jumps_prunes_or_relocates(self, mock_crossings):
+        """Descarta o reubica saltos periféricos en esquinas (> 155px de objetivos) hacia cruces interiores."""
+        from attack.jump_planner import filter_and_relocate_peripheral_jumps
+
+        dets = [
+            Detection("storage_elixir", 0.92, (1530, 370, 1610, 450), (1570, 410)),
+        ]
+        # 1) Sin cruce interior útil: descarta esquina periférica (1684, 250) (dist=196.4 > 155)
+        mock_crossings.return_value = [(1692, 253)]
+        pruned = filter_and_relocate_peripheral_jumps(
+            [(1684, 250)],
+            detections=dets,
+            screen=self.screen,
+            screen_size=(self.w, self.h),
+        )
+        self.assertEqual(pruned, [])
+
+        # 2) Con muro interior cercano al almacén: reubica esquina periférica al muro interior (1590, 360)
+        mock_crossings.return_value = [(1692, 253), (1590, 360)]
+        relocated = filter_and_relocate_peripheral_jumps(
+            [(1684, 250)],
+            detections=dets,
+            screen=self.screen,
+            screen_size=(self.w, self.h),
+        )
+        self.assertEqual(relocated, [(1590, 360)])
+
+    @patch("attack.jump_planner.find_wall_crossings")
+    @patch("vision.wall_compartments.optimize_jumps")
+    def test_supplement_jumps_skips_outer_corner_when_inner_wall_too_far(self, mock_opt, mock_crossings):
+        """_supplement_jumps_for_closed_targets rechaza muros exteriores lejanos (>155px) y prefiere cruce interior."""
+        mock_opt.return_value = MagicMock(
+            jumps=[(1050, 600, 2.0)],
+            final_cost=1.5,
+            debug_overlay=None,
+        )
+        dets = [
+            Detection("storage_dark", 0.95, (1060, 560, 1120, 620), (1090, 590)),
+            Detection("storage_elixir", 0.92, (1530, 370, 1610, 450), (1570, 410)),
+        ]
+        test_settings = dict(SETTINGS)
+        test_settings["attack"] = dict(SETTINGS.get("attack", {}))
+        test_settings["attack"]["jump_placement"] = "compartments"
+        test_settings["attack"]["max_jumps"] = 4
+
+        # Solo muro exterior lejano (1692, 253) -> dist 196.4 px -> NO se agrega
+        mock_crossings.return_value = [(1692, 253)]
+        with patch.dict(ds_mod.SETTINGS, test_settings):
+            res_no_outer = compute_adaptive_jump_targets_from_detections(
+                dets, (self.w, self.h), screen=self.screen
+            )
+        self.assertEqual(res_no_outer, [(1050, 600)])
+
+        # Con muro exterior + interior (1595, 370) -> elige el interior (55px <= 155px)
+        mock_crossings.return_value = [(1692, 253), (1595, 370)]
+        with patch.dict(ds_mod.SETTINGS, test_settings):
+            res_inner = compute_adaptive_jump_targets_from_detections(
+                dets, (self.w, self.h), screen=self.screen
+            )
+        self.assertEqual(res_inner, [(1050, 600), (1595, 370)])
+
+    def test_settings_and_cluster_intersections_weight_town_hall(self):
+        """town_hall tiene peso positivo en jump_loot_weights y min_jump_score>=2 evita colectores aislados."""
+        self.assertGreater(float(SETTINGS["attack"]["jump_loot_weights"]["town_hall"]), 0.0)
+        self.assertGreaterEqual(float(SETTINGS["attack"]["min_jump_score"]), 2.0)
+
+        from attack.jump_planner import _compute_cluster_intersection_jump_targets
+        dets = [
+            Detection("town_hall", 0.95, (1150, 450, 1250, 550), (1200, 500)),
+            Detection("collector_gold", 0.90, (300, 600, 360, 660), (330, 630)),
+        ]
+        jumps = _compute_cluster_intersection_jump_targets(dets, (self.w, self.h))
+        self.assertEqual(len(jumps), 1)
+        self.assertLess(np.hypot(jumps[0][0] - 1200, jumps[0][1] - 500), 120.0)
 
 
 if __name__ == "__main__":

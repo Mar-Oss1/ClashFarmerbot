@@ -31,6 +31,9 @@ class TestEDragStrategy(unittest.TestCase):
         self.strategy.funnel_wait_sec = 0.01
         self.strategy.hero_ability_delay_sec = 0.01
         self.strategy.rage_core_delay_sec = 0.01
+        self.strategy.haste_wave_delay_sec = 0.01
+        self.strategy.sweep_stroke_duration_sec = 0.01
+        self.strategy.sweep_anchor_sec = 0.01
 
     def test_new_templates_exist_and_load(self):
         """Verifica que todos los archivos de plantilla nuevos existen y son válidos."""
@@ -120,9 +123,10 @@ class TestEDragStrategy(unittest.TestCase):
         self.assertTrue("duke_dragon" in heroes or "king" in heroes)
 
     def test_execute_attack_mock_run(self):
-        """Verifica que execute_attack corre sin excepciones y envía las secuencias de taps correctas."""
+        """Verifica que execute_attack corre con barrido horizontal, Haste/Rage y despliega los 4 héroes."""
         army = self.strategy.army
         army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=(1480, 960))
         army.find_rage_spell_in_battle_bar = MagicMock(return_value=(1345, 960))
         army.find_all_heroes_in_battle_bar = MagicMock(return_value={
             "champion": (725, 960),
@@ -131,20 +135,20 @@ class TestEDragStrategy(unittest.TestCase):
             "duke_dragon": (1190, 960),
         })
 
-        self.strategy.rage_core_delay_sec = 0.05
-        self.strategy.hero_ability_delay_sec = 0.05
-
         success = self.strategy.execute_attack()
         self.assertTrue(success)
-        # Debe llamar zoom_half (modo half por defecto) y pan_camera hacia el norte
         self.mock_device.zoom_half.assert_called_once()
-        self.mock_device.pan_camera.assert_called_once()
-        # Debe ejecutar exactamente 2 taps sostenidos separados para los dragones
-        self.assertEqual(self.mock_device.hold_tap.call_count, 2)
-        # Debe desplegar los 4 héroes uno a uno en el mismo punto ancla de los primeros dragones
-        nw_drops, _ = self.strategy.compute_north_triangle_drops(self.dummy_screen)
-        anchor_pt = nw_drops[1]
-        anchor_calls = [call for call in self.mock_device.tap.call_args_list if call[0] == anchor_pt or (len(call[0]) >= 2 and (call[0][0], call[0][1]) == anchor_pt)]
+        self.assertGreaterEqual(self.mock_device.pan_camera.call_count, 2)
+        # Debe ejecutar exactamente 1 barrido continuo (stroke_points) de >= 5 puntos en el borde
+        self.mock_device.stroke_points.assert_called_once()
+        sweep_arg = self.mock_device.stroke_points.call_args[0][0]
+        self.assertEqual(len(sweep_arg), self.strategy.sweep_points_per_side)
+        # Los 4 héroes deben desplegarse detrás del centro real del barrido
+        hero_anchor = sweep_arg[len(sweep_arg) // 2]
+        anchor_calls = [
+            call for call in self.mock_device.tap.call_args_list
+            if len(call[0]) >= 2 and (call[0][0], call[0][1]) == hero_anchor
+        ]
         self.assertEqual(len(anchor_calls), 4)
 
     def test_execute_attack_custom_heroes_only_champion_and_prince(self):
@@ -152,22 +156,23 @@ class TestEDragStrategy(unittest.TestCase):
         self.mock_device.tap.reset_mock()
         army = self.strategy.army
         army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=None)
         army.find_rage_spell_in_battle_bar = MagicMock(return_value=(1345, 960))
         army.find_all_heroes_in_battle_bar = MagicMock(return_value={
             "champion": (725, 960),
             "minion_prince": (880, 960),
         })
 
-        self.strategy.rage_core_delay_sec = 0.01
-        self.strategy.hero_ability_delay_sec = 0.01
-
         success = self.strategy.execute_attack()
         self.assertTrue(success)
 
-        nw_drops, _ = self.strategy.compute_north_triangle_drops(self.dummy_screen)
-        anchor_pt = nw_drops[1]
-        anchor_calls = [call for call in self.mock_device.tap.call_args_list if call[0] == anchor_pt or (len(call[0]) >= 2 and (call[0][0], call[0][1]) == anchor_pt)]
-        # Exactamente 2 héroes soltados en el ancla
+        sweep_arg = self.mock_device.stroke_points.call_args[0][0]
+        anchor_pt = sweep_arg[len(sweep_arg) // 2]
+        anchor_calls = [
+            call for call in self.mock_device.tap.call_args_list
+            if len(call[0]) >= 2 and (call[0][0], call[0][1]) == anchor_pt
+        ]
+        # Exactamente 2 héroes soltados en el ancla del barrido
         self.assertEqual(len(anchor_calls), 2)
 
         # Verificar que se seleccionaron las 2 ranuras y se activaron sus habilidades (2 taps en slot + 2 taps en slot para habilidad = 4 taps totales en slots)
@@ -217,8 +222,12 @@ class TestEDragStrategy(unittest.TestCase):
 
 
     def test_default_config_values(self):
-        """Verifica los valores por defecto del funnel y del borde fijo."""
+        """Verifica los valores por defecto de configuración EDrag Sweep + Haste y compatibilidad."""
         fresh = EDragStrategy(self.mock_device, self.vision)
+        self.assertTrue(fresh.use_horizontal_sweep)
+        self.assertTrue(fresh.prefer_haste_over_rage)
+        self.assertEqual(fresh.sweep_points_per_side, 5)
+        self.assertGreaterEqual(fresh.min_haste_separation_px, 180.0)
         self.assertEqual(fresh.funnel_wait_sec, 2.5)
         self.assertEqual(fresh.default_edge, "NO")
         self.assertEqual(fresh.selected_edge, "NO")
@@ -366,9 +375,11 @@ class TestEDragStrategy(unittest.TestCase):
             self.assertEqual(self.strategy.selected_edge, "NO")
 
     def test_funnel_deployment_order_and_coordination(self):
-        """Verifica que el despliegue del funnel ocurra primero en los extremos y antes de la línea principal."""
+        """Verifica compatibilidad cuando se desactiva use_horizontal_sweep (flujo funnel clásico)."""
+        self.strategy.use_horizontal_sweep = False
         army = self.strategy.army
         army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=None)
         army.find_rage_spell_in_battle_bar = MagicMock(return_value=(1345, 960))
         army.find_all_heroes_in_battle_bar = MagicMock(return_value={"champion": (725, 960)})
 
@@ -404,36 +415,27 @@ class TestEDragStrategy(unittest.TestCase):
             sleep_calls = [c[0][0] for c in mock_sleep.call_args_list]
             self.assertIn(self.strategy.funnel_wait_sec, sleep_calls)
 
-            # Verificar orden de acciones:
-            # 1. Tap edrag slot (407, 955)
-            # 2. Funnel corner 1 en NE ~ (1420, 145)
-            # 3. Funnel corner 2 en NE ~ (1760, 360)
-            # 4. Opening rage
-            # 5. Main push con hold_tap en centro 1 y centro 2
-            # 6. Hero tap en hero_anchor
-            # Encontrar el índice de las acciones clave
             first_tap_edrag_idx = next(i for i, (act, pt) in enumerate(action_log) if pt == (407, 955))
             funnel_1_idx = first_tap_edrag_idx + 1
             funnel_2_idx = first_tap_edrag_idx + 2
 
-            # Los dos taps siguientes deben ser en las esquinas de NE
             pt_f1 = action_log[funnel_1_idx][1]
             pt_f2 = action_log[funnel_2_idx][1]
-            # Cercanos a (1420, 145) y (1760, 360) con margen por jitter
             self.assertAlmostEqual(pt_f1[0], 1420, delta=15)
             self.assertAlmostEqual(pt_f1[1], 145, delta=15)
             self.assertAlmostEqual(pt_f2[0], 1760, delta=15)
             self.assertAlmostEqual(pt_f2[1], 360, delta=15)
 
-            # Las llamadas de hold_tap (empuje central) deben ocurrir DESPUÉS del funnel
             first_hold_tap_idx = next(i for i, (act, pt) in enumerate(action_log) if act == "hold_tap")
             self.assertGreater(first_hold_tap_idx, funnel_2_idx)
 
     def test_edge_points_and_hold_taps_maintain_minimum_separation_and_safe_bounds(self):
         """Verifica separación mínima cuando DeployZoneDetector colapsa puntos y en hold_tap consecutivos."""
+        self.strategy.use_horizontal_sweep = False
         mock_dz = MagicMock()
         mock_dz.is_ready.return_value = True
         mock_dz.predict_mask.return_value = np.zeros((1080, 2400), dtype=np.uint8)
+        mock_dz.has_valid_mask.return_value = True
         # Simular puntos iniciales no desplegables que colapsan al mismo punto cercano
         mock_dz.is_point_deployable.side_effect = lambda x, y, **kw: x >= 1100 and y >= 200
         mock_dz.find_closest_deployable_point.return_value = (1150, 240)
@@ -448,9 +450,9 @@ class TestEDragStrategy(unittest.TestCase):
         self.assertGreaterEqual(corner_dist, self.strategy.min_drop_separation_px - 1.0)
         self.assertGreaterEqual(center_dist, self.strategy.min_drop_separation_px - 1.0)
 
-        # Ejecutar ataque y verificar que los 2 hold_tap tienen separación mínima y están en zona segura
         army = self.strategy.army
         army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=None)
         army.find_rage_spell_in_battle_bar = MagicMock(return_value=(1345, 960))
         army.find_all_heroes_in_battle_bar = MagicMock(return_value={})
 
@@ -486,6 +488,278 @@ class TestEDragStrategy(unittest.TestCase):
             self.assertGreaterEqual(s, 2.5 - 0.3001)
             self.assertLessEqual(s, 2.5 + 0.3001)
         self.assertGreater(len(set(round(s, 4) for s in samples)), 1)
+
+    def test_horizontal_sweep_across_edge_without_funnel_wait_and_tap_fallback(self):
+        """Barrido horizontal respeta HUD (y<=750), omite espera de funnel y soporta fallback sin stroke_points."""
+        army = self.strategy.army
+        army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=(1480, 960))
+        army.find_rage_spell_in_battle_bar = MagicMock(return_value=None)
+        army.find_all_heroes_in_battle_bar = MagicMock(return_value={"warden": (1035, 960)})
+
+        # Verificar en borde Sur/Sureste que ningún punto caiga sobre franja inferior central y > 750
+        for edge_name in DIAMOND_EDGES:
+            pts = self.strategy.get_edge_sweep_points(edge=edge_name)
+            self.assertGreaterEqual(len(pts), 5)
+            for idx, (px, py) in enumerate(pts):
+                self.assertTrue(120 <= px <= 2280 and 140 <= py <= 750, f"Punto fuera de banda segura ({px},{py})")
+                if idx > 0:
+                    prev_x, prev_y = pts[idx - 1]
+                    self.assertGreaterEqual(float(np.hypot(px - prev_x, py - prev_y)), self.strategy.min_drop_separation_px)
+
+        # Ejecutar sin funnel_wait_sec
+        self.strategy.funnel_wait_sec = 9.9
+        with unittest.mock.patch("time.sleep") as mock_sleep:
+            ok = self.strategy.execute_attack()
+        self.assertTrue(ok)
+        sleep_vals = [c[0][0] for c in mock_sleep.call_args_list if c[0]]
+        self.assertFalse(any(abs(v - 9.9) <= 2.0 for v in sleep_vals), "El barrido horizontal no debe esperar funnel previo")
+
+        # Fallback sin stroke_points: debe repartir toques a lo largo de toda la línea del barrido
+        del self.mock_device.stroke_points
+        self.mock_device.tap.reset_mock()
+        ok_fb = self.strategy.execute_attack()
+        self.assertTrue(ok_fb)
+        map_taps = [
+            (c[0][0], c[0][1]) for c in self.mock_device.tap.call_args_list
+            if len(c[0]) >= 2 and c[0][1] <= 750
+        ]
+        # Mínimo 5 puntos de sweep + círculos de Haste + ancla héroe
+        self.assertGreaterEqual(len(map_taps), 7)
+
+    def test_staggered_haste_prefers_haste_advances_forward_without_overlapping(self):
+        """Prioriza Haste sobre Rage, avanza progresivamente hacia objetivos vivos y mantiene >= min_haste_separation_px."""
+        self.strategy.progressive_pan_enabled = False
+        dets_no = [
+            Detection("collector_gold", 0.9, (840, 260, 900, 320), (870, 290)),
+            Detection("storage_gold", 0.9, (1000, 340, 1060, 400), (1030, 370)),
+            Detection("town_hall", 0.95, (1180, 460, 1260, 540), (1220, 500)),
+            Detection("storage_dark", 0.95, (1340, 520, 1400, 580), (1370, 550)),
+        ]
+        army = self.strategy.army
+        army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=(1480, 960))
+        army.find_rage_spell_in_battle_bar = MagicMock(return_value=(1345, 960))
+        army.find_all_heroes_in_battle_bar = MagicMock(return_value={})
+
+        with unittest.mock.patch("vision.yolo_detector.get_detector") as mock_get_det:
+            mock_det = MagicMock()
+            mock_det.is_ready.return_value = True
+            mock_det.detect.return_value = dets_no
+            mock_get_det.return_value = mock_det
+
+            ok = self.strategy.execute_attack()
+
+        self.assertTrue(ok)
+        tap_pts = [tuple(c[0][:2]) for c in self.mock_device.tap.call_args_list if len(c[0]) >= 2]
+        self.assertIn((1480, 960), tap_pts, "Debe seleccionar ranura Haste prioritariamente")
+        self.assertNotIn((1345, 960), tap_pts, "No debe seleccionar Rage cuando existe ranura Haste")
+
+        # Verificar separación mínima entre todos los círculos lanzados en el mapa
+        spell_map_taps = [p for p in tap_pts if p[1] <= 750 and p[0] <= 2280]
+        self.assertGreaterEqual(len(spell_map_taps), 4)
+        for i in range(len(spell_map_taps)):
+            for j in range(i + 1, len(spell_map_taps)):
+                dist = float(np.hypot(spell_map_taps[i][0] - spell_map_taps[j][0], spell_map_taps[i][1] - spell_map_taps[j][1]))
+                self.assertGreaterEqual(dist, self.strategy.min_haste_separation_px - 1.0, f"Haste encimadas en {spell_map_taps[i]} y {spell_map_taps[j]}")
+
+    def test_haste_waves_skip_cleaned_zones_on_live_redetection(self):
+        """En oleadas posteriores, omite flancos ya limpiados y apunta únicamente a objetivos vivos restantes."""
+        sweep = self.strategy.get_edge_sweep_points(edge="NO")
+        # Simulamos que la oleada 1 ya cubrió (960, 290) en la izquierda
+        used_history = [(960, 290), (1160, 240)]
+
+        # Re-detección viva solo conserva almacén y TH vivos en el sector derecho/núcleo (izquierda limpia)
+        live_dets_remaining = [
+            Detection("storage_dark", 0.94, (1440, 480, 1500, 540), (1470, 510)),
+            Detection("town_hall", 0.96, (1240, 500, 1320, 580), (1280, 540)),
+        ]
+        wave2 = self.strategy.plan_haste_wave_points(
+            edge="NO",
+            sweep_points=sweep,
+            detections=live_dets_remaining,
+            used_haste_history=used_history,
+            wave_index=1,
+            spell_count=3,
+            require_live_targets=True,
+        )
+        self.assertGreaterEqual(len(wave2), 1)
+        for hx, hy in wave2:
+            # No debe lanzar en zona izquierda ya limpia (< 1080)
+            self.assertGreater(hx, 1080, f"Haste cayó en zona izquierda ya limpia: {(hx, hy)}")
+            for px, py in used_history:
+                self.assertGreaterEqual(float(np.hypot(hx - px, hy - py)), self.strategy.min_haste_separation_px)
+
+        # Si ya no quedan objetivos vivos en pantalla, debe devolver lista vacía sin gastar hechizos
+        wave_empty = self.strategy.plan_haste_wave_points(
+            edge="NO",
+            sweep_points=sweep,
+            detections=[],
+            used_haste_history=used_history,
+            wave_index=2,
+            spell_count=2,
+            require_live_targets=True,
+        )
+        self.assertEqual(wave_empty, [])
+
+    def test_early_exit_on_target_destruction_or_stagnation_and_state_machine_handoff(self):
+        """Detiene oleadas restantes cuando alcanza target_destruction_percent/estancamiento y ClashStateMachine cierra de inmediato."""
+        from core.state_machine import ClashStateMachine, BotState
+
+        army = self.strategy.army
+        army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=(1480, 960))
+        army.find_rage_spell_in_battle_bar = MagicMock(return_value=None)
+        army.find_all_heroes_in_battle_bar = MagicMock(return_value={"queen": (880, 960)})
+
+        fake_reader = MagicMock()
+        fake_reader.read_destruction_percentage.return_value = 74  # >= 70% objetivo cumplido antes de oleada 2
+        self.strategy._damage_reader = fake_reader
+
+        ok = self.strategy.execute_attack()
+        self.assertTrue(ok)
+        self.assertTrue(self.strategy._early_exit_triggered)
+        self.assertTrue(self.strategy._allow_early_surrender)
+        self.assertIn("74pct", self.strategy._early_exit_reason)
+
+        # Solo debió seleccionar Haste para la oleada #1 (se cortaron las oleadas #2 y #3)
+        haste_slot_taps = [c for c in self.mock_device.tap.call_args_list if tuple(c[0][:2]) == (1480, 960)]
+        self.assertEqual(len(haste_slot_taps), 1)
+
+        # Validar estancamiento directo en should_abort_attack
+        self.strategy._last_damage_pct = 42
+        self.strategy._last_damage_increase_ts = 0.0
+        with unittest.mock.patch("attack.edrag_strategy.time.monotonic", return_value=10.0):
+            fake_reader.read_destruction_percentage.return_value = 42
+            stag_abort, stag_reason = self.strategy.should_abort_attack(self.dummy_screen, elapsed_sec=13.0)
+        self.assertTrue(stag_abort)
+        self.assertIn("stagnated_42pct", stag_reason)
+
+        # Validar integración en ClashStateMachine WAITING_BATTLE_END (_tick)
+        sm = ClashStateMachine.__new__(ClashStateMachine)
+        sm.device = self.mock_device
+        sm.vision = self.vision
+        sm.edrag_deployer = self.strategy
+        sm.active_army_type = "edrag_rush"
+        sm.state = BotState.WAITING_BATTLE_END
+        sm.ledger = MagicMock(attacks_completed=0)
+        sm.finish_battle_sequence = MagicMock()
+
+        with unittest.mock.patch("core.state_machine.save_debug_image_async"):
+            sm._tick()
+        sm.finish_battle_sequence.assert_called_once_with(allow_surrender=True)
+        self.assertEqual(sm.state, BotState.COLLECTING_LOOT)
+
+    def test_progressive_pan_follows_downward_front_and_re_evaluates_live_targets(self):
+        """En oleadas posteriores, la cámara panea hacia abajo acotada, desplaza historial y re-evalúa objetivos sin cruzar y>750."""
+        # Construir pantallas sintéticas texturizadas para medir _estimate_camera_view_shift real (-120px en Y)
+        rng = np.random.default_rng(42)
+        world_canvas = rng.integers(30, 220, size=(1600, 2400, 3), dtype=np.uint8)
+        scr_start = world_canvas[0:1080, 0:2400].copy()
+        scr_wave2 = world_canvas[140:1220, 0:2400].copy()  # Cámara bajó 140px (mundo subió dy=-140px)
+        scr_wave3 = world_canvas[280:1360, 0:2400].copy()  # Cámara bajó otros 140px
+
+        shift_measured = self.strategy._estimate_camera_view_shift(scr_start, scr_wave2, cam_dx_rel=0.0, cam_dy_rel=0.16)
+        self.assertEqual(shift_measured, (0, -140))
+
+        # Flujo completo desde NO avanzando hacia objetivos bajos (y=680) -> dispara paneo progresivo hacia abajo (sy1 > sy2)
+        army = self.strategy.army
+        army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=(1480, 960))
+        army.find_rage_spell_in_battle_bar = MagicMock(return_value=None)
+        army.find_all_heroes_in_battle_bar = MagicMock(return_value={})
+
+        dets_start = [
+            Detection("storage_gold", 0.92, (880, 260, 940, 320), (910, 290)),
+            Detection("collector_elixir", 0.90, (820, 220, 880, 280), (850, 250)),
+            Detection("town_hall", 0.95, (1180, 620, 1260, 700), (1220, 660)),
+        ]
+        # Tras bajar cámara en oleada 2, el núcleo aparece claramente en zona media-baja y parte superior ya limpiada
+        dets_wave2 = [
+            Detection("town_hall", 0.95, (1180, 520, 1260, 600), (1220, 560)),
+            Detection("storage_dark", 0.94, (1320, 580, 1380, 640), (1350, 610)),
+        ]
+        # En oleada 3, queda un objetivo aún más al sur reveló por el 2do paneo
+        dets_wave3 = [
+            Detection("storage_elixir", 0.93, (1380, 600, 1440, 660), (1410, 630)),
+        ]
+
+        # screenshot se llama en: start, pre2, wait2, post_pan2, pre3, wait3, post_pan3, final
+        self.mock_device.screenshot.side_effect = [
+            scr_start, scr_start, scr_start, scr_wave2,
+            scr_wave2, scr_wave2, scr_wave3, scr_wave3,
+        ]
+
+        with unittest.mock.patch("vision.yolo_detector.get_detector") as mock_get_det:
+            mock_det = MagicMock()
+            mock_det.is_ready.return_value = True
+            mock_det.detect.side_effect = [dets_start, dets_wave2, dets_wave3]
+            mock_get_det.return_value = mock_det
+
+            ok = self.strategy.execute_attack()
+
+        self.assertTrue(ok)
+        # Debió invocar YOLO inicialmente + tras cada paneo progresivo (3 detecciones)
+        self.assertEqual(mock_det.detect.call_count, 3)
+
+        # Verificar paneos progresivos posteriores al inicial (cam_dy > 0 => sy1 > sy2 dentro de [0.22..0.68])
+        pan_calls = [c[0] for c in self.mock_device.pan_camera.call_args_list]
+        self.assertGreaterEqual(len(pan_calls), 3)
+        for sx1, sy1, sx2, sy2 in pan_calls[1:]:
+            self.assertGreater(sy1, sy2, f"El paneo progresivo de seguimiento debe deslizar hacia arriba para bajar la cámara: {(sx1, sy1, sx2, sy2)}")
+            self.assertTrue(0.22 <= sx1 <= 0.78 and 0.22 <= sx2 <= 0.78)
+            self.assertTrue(0.22 <= sy1 <= 0.68 and 0.22 <= sy2 <= 0.68)
+
+        # Todos los toques de Haste en el mapa deben permanecer dentro de límites seguros (y <= 750)
+        map_taps = [tuple(c[0][:2]) for c in self.mock_device.tap.call_args_list if len(c[0]) >= 2 and c[0][1] < 850]
+        self.assertGreaterEqual(len(map_taps), 4)
+        for hx, hy in map_taps:
+            self.assertTrue(120 <= hx <= 2280 and 140 <= hy <= 750, f"Hechizo fuera de límites seguros: {(hx, hy)}")
+
+        # En espacio global tras ajustar por cada paneo, los círculos nunca se enciman
+        world_pts = self.strategy._last_haste_world_points
+        self.assertGreaterEqual(len(world_pts), 4)
+        for i in range(len(world_pts)):
+            for j in range(i + 1, len(world_pts)):
+                w_dist = float(np.hypot(world_pts[i][0] - world_pts[j][0], world_pts[i][1] - world_pts[j][1]))
+                self.assertGreaterEqual(w_dist, self.strategy.min_haste_separation_px - 1.0, f"Haste global encimado tras paneo: {world_pts[i]} y {world_pts[j]}")
+
+        # El paneo acumulado jamás excede progressive_pan_max_total_rel (+ tolerancia numérica)
+        cum_x, cum_y = self.strategy._cumulative_pan_rel
+        self.assertLessEqual(abs(cum_x), self.strategy.progressive_pan_max_total_rel + 0.05)
+        self.assertLessEqual(abs(cum_y), self.strategy.progressive_pan_max_total_rel + 0.05)
+
+    def test_south_edge_selection_triggers_downward_initial_follow_pan(self):
+        """Si YOLO elige un borde Sur (SO/SE), ajusta la cámara hacia abajo antes del barrido y respeta y<=750."""
+        dets_se = [
+            Detection("storage_elixir", 0.90, (1500, 680, 1560, 740), (1530, 710)),
+            Detection("storage_gold", 0.89, (1600, 660, 1660, 720), (1630, 690)),
+            Detection("town_hall", 0.94, (1450, 640, 1530, 720), (1490, 680)),
+        ]
+        army = self.strategy.army
+        army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=(1480, 960))
+        army.find_rage_spell_in_battle_bar = MagicMock(return_value=None)
+        army.find_all_heroes_in_battle_bar = MagicMock(return_value={})
+
+        with unittest.mock.patch("vision.yolo_detector.get_detector") as mock_get_det:
+            mock_det = MagicMock()
+            mock_det.is_ready.return_value = True
+            mock_det.detect.return_value = dets_se
+            mock_get_det.return_value = mock_det
+
+            ok = self.strategy.execute_attack()
+
+        self.assertTrue(ok)
+        self.assertEqual(self.strategy.selected_edge, "SE")
+        pan_calls = [c[0] for c in self.mock_device.pan_camera.call_args_list]
+        # Llamada 0: zoom Norte inicial (sy1 < sy2); Llamada 1: re-encuadre hacia abajo para revelar borde Sur (sy1 > sy2)
+        self.assertGreaterEqual(len(pan_calls), 2)
+        self.assertGreater(pan_calls[1][1], pan_calls[1][3], "Debe bajar la cámara cuando el borde seleccionado es Sur (SE/SO)")
+
+        sweep_arg = self.mock_device.stroke_points.call_args[0][0]
+        for sx, sy in sweep_arg:
+            self.assertTrue(120 <= sx <= 2280 and 140 <= sy <= 750, f"Sweep Sur cayó en franja inferior vetada: {(sx, sy)}")
 
 
 if __name__ == "__main__":
