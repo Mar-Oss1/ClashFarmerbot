@@ -1310,6 +1310,35 @@ class TestTwoPhaseSneakyDeployment(unittest.TestCase):
         self.assertFalse(self.strat._exterior_only_exit)
         self.assertEqual(call_flags, [("CENTRO", True, True), ("CENTRO", False, False)])
 
+    def test_exterior_settle_sec_default_is_5_seconds(self):
+        """Verifica que settings.json y DeploymentStrategy usen exterior_settle_sec=5.0 antes de evaluar Fase 2."""
+        from core.config import SETTINGS
+
+        self.assertEqual(float(SETTINGS["attack"]["exterior_settle_sec"]), 5.0)
+        self.mock_dev.is_mock = False
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        fake_rr = MagicMock()
+        fake_rr.read_enemy_loot.return_value = {"gold": 10_000, "elixir": 10_000, "dark_elixir": 100}
+        self.strat._resource_reader = fake_rr
+
+        cfg_default_settle = {
+            "attack": {
+                "two_phase_sneaky_enabled": True,
+                "core_entry_min_gold": 150_000,
+                "core_entry_min_elixir": 150_000,
+                "core_entry_min_dark": 1_500,
+                "enable_camera_pan": False,
+            }
+        }
+        with patch("attack.deployment_strategy.SETTINGS", cfg_default_settle), \
+             patch.object(self.strat, "_execute_single_zone_quota_deploy", return_value=(4, [])), \
+             patch("attack.deployment_strategy.time.sleep") as mock_sleep:
+            ok = self.strat._deploy_by_structure_quotas(detections=[], screen_centered=screen)
+
+        self.assertTrue(ok)
+        self.assertTrue(self.strat._exterior_only_exit)
+        mock_sleep.assert_any_call(5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

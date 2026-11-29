@@ -116,7 +116,7 @@
     "early_exit_low_loot_dark": 500,
     "early_exit_stall_sec": 4.0,
     "two_phase_sneaky_enabled": true,
-    "exterior_settle_sec": 2.5,
+    "exterior_settle_sec": 5.0,
     "core_entry_min_gold": 150000,
     "core_entry_min_elixir": 150000,
     "core_entry_min_dark": 1500,

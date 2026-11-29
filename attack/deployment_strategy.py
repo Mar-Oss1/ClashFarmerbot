@@ -3604,7 +3604,7 @@ class DeploymentStrategy:
                 attacked_centers_out=phase1_centers,
             )
             if phase1_deployed > 0 and self.device is not None:
-                settle_sec = float(atk_cfg.get("exterior_settle_sec", 2.5))
+                settle_sec = float(atk_cfg.get("exterior_settle_sec", 5.0))
                 if settle_sec > 0.0 and not getattr(self.device, "is_mock", False):
                     time.sleep(settle_sec)
                 mid_loot = None
