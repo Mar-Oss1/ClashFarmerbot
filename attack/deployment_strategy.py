@@ -3301,7 +3301,23 @@ class DeploymentStrategy:
                 time.sleep(lead_wait - elapsed_swb)
 
         if self._troop_inventory.get("goblins", 0) > 0:
+            if self._is_goblin_slot_exhausted(screen):
+                log.info(
+                    "🛑 [%s] Tarjeta de Duendes Furtivos agotada (slot en escala de grises). "
+                    "Sincronizando inventario a 0 y deteniendo despliegue.",
+                    zone_name,
+                )
+                self._troop_inventory["goblins"] = 0
+                return 0, unreached_targets
             self._ensure_goblins_selected()
+            if self._is_goblin_slot_exhausted(screen):
+                log.info(
+                    "🛑 [%s] Tarjeta de Duendes Furtivos agotada (slot en escala de grises). "
+                    "Sincronizando inventario a 0 y deteniendo despliegue.",
+                    zone_name,
+                )
+                self._troop_inventory["goblins"] = 0
+                return 0, unreached_targets
         if hasattr(self, "_combat_zones"):
             self._combat_zones.add(zone_key)
         total_deployed = 0
@@ -3525,6 +3541,21 @@ class DeploymentStrategy:
                     "drop": drop_used,
                     "quota": deployed_here
                 })
+
+            # Verificación ligera periódica (sin OCR) de tarjeta agotada en barra
+            slot_check_screen = post_screen if (should_verify_bounce and deployed_here > 0) else None
+            if slot_check_screen is None and self.device is not None and ((idx_t + 1) % 4 == 0):
+                slot_check_screen = self.device.screenshot()
+            if self._troop_inventory.get("goblins", 0) > 0 and self._is_goblin_slot_exhausted(slot_check_screen):
+                log.info(
+                    "🛑 [%s] Tarjeta de Duendes Furtivos agotada en barra (escala de grises tras drop #%d). "
+                    "Sincronizando inventario a 0 y deteniendo oleada.",
+                    zone_name,
+                    idx_t + 1,
+                )
+                self._troop_inventory["goblins"] = 0
+                break
+
             HumanBehavior.sleep_jittered(0.06, spread=0.33, min_sec=0.04)
 
         # Resincronizar conteo real si taps previos rebotaron y dejaron tropas vivas en bandeja
@@ -3541,6 +3572,45 @@ class DeploymentStrategy:
     def _has_useful_troops_for_flank(self) -> bool:
         """Indica si aún quedan tropas desplegables útiles (duendes) para explorar flancos."""
         return self._troop_inventory.get("goblins", 0) > 0
+
+    def _is_goblin_slot_exhausted(
+        self,
+        screen: np.ndarray | None,
+        sat_threshold: float = 20.0,
+    ) -> bool:
+        """
+        Inspección ligera (sin OCR) del ROI del slot de Duendes Furtivos.
+        Si la tarjeta aparece en escala de grises (saturación HSV media < sat_threshold)
+        sobre un frame real con contraste suficiente, indica que la tarjeta está vacía.
+        Si el slot no está localizado o el frame es sintético/plano, retorna False
+        para mantener el contador local como respaldo.
+        """
+        if screen is None or not isinstance(screen, np.ndarray) or screen.ndim != 3 or screen.size == 0:
+            return False
+
+        gpos = self._cached_goblin_slot_pos or getattr(getattr(self, "_battle_slots", None), "goblin", None)
+        if not gpos or len(gpos) < 2:
+            return False
+
+        h, w = screen.shape[:2]
+        cx, cy = int(round(gpos[0])), int(round(gpos[1]))
+        half_w = max(24, int(round(36 * (w / 2400.0))))
+        half_h = max(28, int(round(42 * (h / 1080.0))))
+        x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+        y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+        if (x2 - x1) < 10 or (y2 - y1) < 10:
+            return False
+
+        roi = screen[y1:y2, x1:x2]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        mean_v = float(np.mean(hsv[:, :, 2]))
+        std_gray = float(np.std(gray))
+        if mean_v < 25.0 or std_gray < 8.0:
+            return False
+
+        mean_sat = float(np.mean(hsv[:, :, 1]))
+        return mean_sat < float(sat_threshold)
 
     def _deploy_by_structure_quotas(
         self,

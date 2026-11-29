@@ -1340,6 +1340,114 @@ class TestTwoPhaseSneakyDeployment(unittest.TestCase):
         mock_sleep.assert_any_call(5.0)
 
 
+class TestGoblinSlotExhaustionGuard(unittest.TestCase):
+    """Verifica detención inmediata cuando la tarjeta de Duendes aparece en escala de grises."""
+
+    def setUp(self):
+        self.mock_dev = MagicMock()
+        self.mock_dev.width = 2400
+        self.mock_dev.height = 1080
+        self.mock_dev.is_mock = True
+        self.mock_army = MagicMock()
+        self.mock_army.find_goblins_in_battle_bar.return_value = (420, 960)
+        self.strat = DeploymentStrategy(self.mock_dev, MagicMock(), self.mock_army)
+
+    @staticmethod
+    def _make_screen_with_slot(colored: bool) -> np.ndarray:
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        # Pintar ROI del slot (420, 960) con contraste real
+        roi = screen[915:1005, 380:460]
+        if colored:
+            # Verde saturado con variación de brillo (tarjeta activa)
+            roi[:, :, 0] = 35
+            roi[:, :, 1] = 175
+            roi[:, :, 2] = 45
+            roi[:45, :, 1] = 115
+        else:
+            # Escala de grises con variación de brillo (tarjeta vacía/agotada)
+            roi[:, :] = (130, 130, 130)
+            roi[:45, :] = (85, 85, 85)
+        return screen
+
+    def test_colored_goblin_slot_continues_deploying(self):
+        """(a) Si el slot de Duendes tiene color, continúa desplegando normalmente."""
+        screen_colored = self._make_screen_with_slot(colored=True)
+        self.mock_dev.screenshot.return_value = screen_colored
+        self.strat._troop_inventory["goblins"] = 20
+        self.strat._cached_goblin_slot_pos = (420, 960)
+
+        targets = [
+            Detection("collector_gold", 0.95, (720, 480, 770, 530), (745, 505)),
+            Detection("collector_elixir", 0.95, (720, 560, 770, 610), (745, 585)),
+        ]
+        green_rect = np.array([[700, 250], [1700, 250], [1700, 750], [700, 750]], dtype=np.int32)
+        red_rect = np.array([[850, 320], [1550, 320], [1550, 680], [850, 680]], dtype=np.int32)
+
+        cfg = {
+            "attack": {
+                "use_super_wall_breakers": False,
+                "use_heroes": False,
+                "haste_per_breach": 0,
+                "verify_red_zone_bounce": False,
+                "boundary_detection_mode": "canonical_diamond",
+            }
+        }
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch("attack.deployment_strategy.get_detector", return_value=MagicMock(is_ready=lambda: True)), \
+             patch("time.sleep"):
+            deployed, _ = self.strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=[],
+                skip_spells=True,
+                precomputed_screen=screen_colored,
+                precomputed_detections=targets,
+                precomputed_green=green_rect,
+                precomputed_red=red_rect,
+            )
+
+        self.assertEqual(deployed, 4)
+        self.assertEqual(self.strat._troop_inventory["goblins"], 16)
+
+    def test_grayscale_goblin_slot_stops_deployment_and_zeroes_inventory(self):
+        """(b) Si el slot está en escala de grises aunque el contador local sea > 0, corta el despliegue y pone 0."""
+        screen_gray = self._make_screen_with_slot(colored=False)
+        self.mock_dev.screenshot.return_value = screen_gray
+        self.strat._troop_inventory["goblins"] = 40
+        self.strat._cached_goblin_slot_pos = (420, 960)
+
+        targets = [
+            Detection("collector_gold", 0.95, (720, 480, 770, 530), (745, 505)),
+        ]
+        green_rect = np.array([[700, 250], [1700, 250], [1700, 750], [700, 750]], dtype=np.int32)
+        red_rect = np.array([[850, 320], [1550, 320], [1550, 680], [850, 680]], dtype=np.int32)
+
+        cfg = {
+            "attack": {
+                "use_super_wall_breakers": False,
+                "use_heroes": False,
+                "haste_per_breach": 0,
+                "verify_red_zone_bounce": False,
+                "boundary_detection_mode": "canonical_diamond",
+            }
+        }
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch("attack.deployment_strategy.get_detector", return_value=MagicMock(is_ready=lambda: True)), \
+             patch("time.sleep"):
+            deployed, _ = self.strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=[],
+                skip_spells=True,
+                precomputed_screen=screen_gray,
+                precomputed_detections=targets,
+                precomputed_green=green_rect,
+                precomputed_red=red_rect,
+            )
+
+        self.assertEqual(deployed, 0)
+        self.assertEqual(self.strat._troop_inventory["goblins"], 0)
+        self.mock_dev.tap.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
 
