@@ -235,13 +235,17 @@ class BotProcessController:
 class BotLauncherApp(ctk.CTk):
     """Interfaz gráfica principal del lanzador con CustomTkinter."""
 
-    def __init__(self, config_path: str = CONFIG_PATH):
+    def __init__(self, config_path: str = CONFIG_PATH, telemetry_db_path: Optional[str] = None):
         super().__init__()
         self.config_path = config_path
+        self.telemetry_db_path = telemetry_db_path
         self.controller = BotProcessController()
         self.log_queue: queue.Queue[str] = queue.Queue()
         self._is_active: bool = True
         self._poll_job: Optional[str] = None
+        self._metrics_job: Optional[str] = None
+        self._metrics_refreshing: bool = False
+        self._latest_metrics: dict = {}
 
         # Configuración estética
         ctk.set_appearance_mode("Dark")
@@ -257,6 +261,7 @@ class BotLauncherApp(ctk.CTk):
         self._create_widgets()
         self._load_values_into_ui()
         self._poll_log_queue()
+        self._schedule_metrics_refresh(delay_ms=250)
 
         # Protocolo de cierre
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -389,21 +394,79 @@ class BotLauncherApp(ctk.CTk):
         )
         self.clear_btn.grid(row=0, column=2, padx=10, pady=10, sticky="ew")
 
-        # Frame de Logs
-        self.log_frame = ctk.CTkFrame(self, corner_radius=10)
-        self.log_frame.pack(fill="both", expand=True, padx=15, pady=(5, 15))
+        # Pestañas inferiores: Logs en Vivo y Estadísticas (Telemetría SQLite)
+        self.main_tabview = ctk.CTkTabview(self, corner_radius=10)
+        self.main_tabview.pack(fill="both", expand=True, padx=15, pady=(5, 15))
 
-        ctk.CTkLabel(
-            self.log_frame, text="📜 Logs en Vivo:", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", padx=10, pady=(8, 2))
+        self.tab_logs = self.main_tabview.add("📜 Logs en Vivo")
+        self.tab_stats = self.main_tabview.add("📊 Estadísticas")
 
+        # --- Tab 1: Logs en Vivo ---
         self.log_textbox = ctk.CTkTextbox(
-            self.log_frame,
+            self.tab_logs,
             wrap="char",
             font=ctk.CTkFont(family="Consolas", size=12)
         )
-        self.log_textbox.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.log_textbox.pack(fill="both", expand=True, padx=6, pady=6)
         self.log_textbox.configure(state="disabled")
+
+        # --- Tab 2: Estadísticas de Telemetría ---
+        stats_toolbar = ctk.CTkFrame(self.tab_stats, fg_color="transparent")
+        stats_toolbar.pack(fill="x", padx=8, pady=(6, 4))
+
+        self.stats_scope_menu = ctk.CTkSegmentedButton(
+            stats_toolbar,
+            values=["Sesión Actual", "Histórico"],
+            command=lambda _v: self._apply_metrics_to_ui(self._latest_metrics),
+        )
+        self.stats_scope_menu.set("Sesión Actual")
+        self.stats_scope_menu.pack(side="left")
+
+        self.refresh_stats_btn = ctk.CTkButton(
+            stats_toolbar,
+            text="🔄 Refrescar",
+            width=120,
+            command=self._refresh_metrics_async,
+        )
+        self.refresh_stats_btn.pack(side="right")
+
+        kpi_grid = ctk.CTkFrame(self.tab_stats, corner_radius=8)
+        kpi_grid.pack(fill="x", padx=8, pady=4)
+        kpi_grid.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        self.stat_labels: dict[str, ctk.CTkLabel] = {}
+        kpi_specs = [
+            ("gold_per_hour", "Oro / h", 0, 0),
+            ("elixir_per_hour", "Elixir / h", 0, 1),
+            ("dark_per_hour", "Oscuro / h", 0, 2),
+            ("total_attacks", "Ataques", 0, 3),
+            ("avg_duration_s", "Duración prom.", 1, 0),
+            ("avg_next_count", "Next prom.", 1, 1),
+            ("total_loot", "Botín acumulado", 1, 2),
+            ("stop_reason", "Último estado", 1, 3),
+        ]
+        for key, title, r, c in kpi_specs:
+            cell = ctk.CTkFrame(kpi_grid, fg_color="transparent")
+            cell.grid(row=r, column=c, padx=8, pady=6, sticky="ew")
+            ctk.CTkLabel(cell, text=title, font=ctk.CTkFont(size=11), text_color="#A0A0A0").pack(anchor="w")
+            val_lbl = ctk.CTkLabel(cell, text="0", font=ctk.CTkFont(size=14, weight="bold"))
+            val_lbl.pack(anchor="w")
+            self.stat_labels[key] = val_lbl
+
+        ctk.CTkLabel(
+            self.tab_stats,
+            text="📋 Desglose por motivo de cierre (end_reason):",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(anchor="w", padx=10, pady=(6, 2))
+
+        self.end_reason_textbox = ctk.CTkTextbox(
+            self.tab_stats,
+            height=110,
+            wrap="none",
+            font=ctk.CTkFont(family="Consolas", size=12),
+        )
+        self.end_reason_textbox.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.end_reason_textbox.configure(state="disabled")
 
     def _load_values_into_ui(self):
         """Carga la configuración actual en los widgets de la GUI."""
@@ -571,11 +634,89 @@ class BotLauncherApp(ctk.CTk):
             self.controller.stop()
         self.destroy()
 
+    def _schedule_metrics_refresh(self, delay_ms: int = 15000):
+        """Programa refresco periódico ligero de estadísticas sin bloquear la UI."""
+        if not getattr(self, "_is_active", True):
+            return
+        self._metrics_job = self.after(delay_ms, self._on_metrics_timer)
+
+    def _on_metrics_timer(self):
+        if not getattr(self, "_is_active", True):
+            return
+        self._refresh_metrics_async()
+        self._schedule_metrics_refresh(delay_ms=15000)
+
+    def _refresh_metrics_async(self):
+        """Consulta SQLite en hilo secundario en modo solo lectura y actualiza la GUI."""
+        if not getattr(self, "_is_active", True) or self._metrics_refreshing:
+            return
+        self._metrics_refreshing = True
+
+        def _worker():
+            metrics = {}
+            try:
+                from core.telemetry import Telemetry
+                tel = Telemetry(db_path=self.telemetry_db_path, read_only=True)
+                metrics = tel.get_dashboard_metrics()
+            except Exception:
+                metrics = {}
+            finally:
+                self._metrics_refreshing = False
+            if getattr(self, "_is_active", True):
+                try:
+                    self.after(0, lambda m=metrics: self._apply_metrics_to_ui(m))
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_metrics_to_ui(self, metrics: dict):
+        """Renderiza el diccionario de métricas en la pestaña Estadísticas."""
+        if not getattr(self, "_is_active", True) or not hasattr(self, "stat_labels"):
+            return
+        if metrics:
+            self._latest_metrics = metrics
+        scope = "historical" if self.stats_scope_menu.get() == "Histórico" else "session"
+        data = (self._latest_metrics or {}).get(scope, {})
+
+        self.stat_labels["gold_per_hour"].configure(text=f"{int(round(data.get('gold_per_hour', 0))):,}")
+        self.stat_labels["elixir_per_hour"].configure(text=f"{int(round(data.get('elixir_per_hour', 0))):,}")
+        self.stat_labels["dark_per_hour"].configure(text=f"{int(round(data.get('dark_per_hour', 0))):,}")
+        self.stat_labels["total_attacks"].configure(text=str(data.get("total_attacks", 0)))
+        self.stat_labels["avg_duration_s"].configure(text=f"{data.get('avg_duration_s', 0.0):.1f}s")
+        self.stat_labels["avg_next_count"].configure(text=f"{data.get('avg_next_count', 0.0):.1f}")
+        self.stat_labels["total_loot"].configure(
+            text=f"O:{data.get('total_gold', 0):,} | E:{data.get('total_elixir', 0):,} | D:{data.get('total_dark', 0):,}"
+        )
+        self.stat_labels["stop_reason"].configure(text=str(data.get("stop_reason") or "—"))
+
+        reasons = data.get("end_reasons", {})
+        total_atk = max(1, int(data.get("total_attacks", 0)))
+        lines = []
+        if reasons:
+            lines.append(f"{'end_reason':<28} {'ataques':>8} {'%':>7}")
+            lines.append("-" * 46)
+            for reason, cnt in reasons.items():
+                pct = (cnt / total_atk) * 100.0
+                lines.append(f"{reason:<28} {cnt:>8} {pct:>6.1f}%")
+        else:
+            lines.append("Sin ataques registrados aún.")
+
+        self.end_reason_textbox.configure(state="normal")
+        self.end_reason_textbox.delete("1.0", "end")
+        self.end_reason_textbox.insert("1.0", "\n".join(lines))
+        self.end_reason_textbox.configure(state="disabled")
+
     def destroy(self):
         self._is_active = False
         if getattr(self, "_poll_job", None) is not None:
             try:
                 self.after_cancel(self._poll_job)
+            except Exception:
+                pass
+        if getattr(self, "_metrics_job", None) is not None:
+            try:
+                self.after_cancel(self._metrics_job)
             except Exception:
                 pass
         super().destroy()

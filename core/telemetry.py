@@ -23,18 +23,26 @@ DEFAULT_TELEMETRY_DB = os.path.join(PROJECT_ROOT, "logs", "telemetry.db")
 class Telemetry:
     """Almacén SQLite en modo WAL para auditoría de ataques y sesiones."""
 
-    def __init__(self, db_path: str | None = None):
+    def __init__(self, db_path: str | None = None, read_only: bool = False):
         self.db_path = db_path or DEFAULT_TELEMETRY_DB
-        self._init_db()
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            self._init_db()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=3.0)
+    def _connect(self, read_only: bool | None = None) -> Iterator[sqlite3.Connection]:
+        ro = self.read_only if read_only is None else bool(read_only)
+        if ro and self.db_path != ":memory:":
+            uri = f"file:{os.path.abspath(self.db_path)}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=3.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=3000;")
             yield conn
-            conn.commit()
+            if not ro:
+                conn.commit()
         finally:
             conn.close()
 
@@ -261,3 +269,179 @@ class Telemetry:
         except Exception as exc:
             log.warning("⚠️ Error leyendo sesiones de telemetría: %s", exc)
             return []
+
+    @staticmethod
+    def _empty_summary(session_id: int | None = None) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "total_attacks": 0,
+            "total_gold": 0,
+            "total_elixir": 0,
+            "total_dark": 0,
+            "gold_per_hour": 0.0,
+            "elixir_per_hour": 0.0,
+            "dark_per_hour": 0.0,
+            "avg_duration_s": 0.0,
+            "avg_next_count": 0.0,
+            "elapsed_hours": 0.0,
+            "end_reasons": {},
+            "stop_reason": None,
+        }
+
+    def _aggregate_attacks(
+        self,
+        conn: sqlite3.Connection,
+        session_id: int | None = None,
+        elapsed_hours: float | None = None,
+        stop_reason: str | None = None,
+    ) -> dict[str, Any]:
+        where_sql = "WHERE session_id = ?" if session_id is not None else ""
+        params: tuple[Any, ...] = (int(session_id),) if session_id is not None else ()
+
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(loot_gold), 0) AS sum_gold,
+                   COALESCE(SUM(loot_elixir), 0) AS sum_elixir,
+                   COALESCE(SUM(loot_dark), 0) AS sum_dark,
+                   COALESCE(AVG(duration_s), 0.0) AS avg_dur,
+                   COALESCE(AVG(next_count), 0.0) AS avg_next,
+                   COALESCE(SUM(duration_s), 0.0) AS sum_dur,
+                   MIN(ts) AS min_ts,
+                   MAX(ts) AS max_ts
+              FROM attacks
+              {where_sql}
+            """,
+            params,
+        ).fetchone()
+
+        total_attacks = int(row["cnt"]) if row else 0
+        if total_attacks == 0:
+            empty = self._empty_summary(session_id=session_id)
+            empty["stop_reason"] = stop_reason
+            if elapsed_hours is not None:
+                empty["elapsed_hours"] = round(max(0.0, float(elapsed_hours)), 4)
+            return empty
+
+        total_gold = int(row["sum_gold"])
+        total_elixir = int(row["sum_elixir"])
+        total_dark = int(row["sum_dark"])
+        avg_dur = round(float(row["avg_dur"]), 2)
+        avg_next = round(float(row["avg_next"]), 2)
+        sum_dur = float(row["sum_dur"])
+
+        eff_hours = float(elapsed_hours) if elapsed_hours is not None else 0.0
+        if eff_hours <= 0.0:
+            min_ts = row["min_ts"]
+            max_ts = row["max_ts"]
+            span_s = max(0.0, float(max_ts - min_ts)) if (min_ts is not None and max_ts is not None) else 0.0
+            eff_hours = max(span_s, sum_dur, 1.0) / 3600.0
+
+        reason_rows = conn.execute(
+            f"""
+            SELECT COALESCE(NULLIF(end_reason, ''), 'unknown') AS reason, COUNT(*) AS cnt
+              FROM attacks
+              {where_sql}
+             GROUP BY reason
+             ORDER BY cnt DESC, reason ASC
+            """,
+            params,
+        ).fetchall()
+        end_reasons = {str(r["reason"]): int(r["cnt"]) for r in reason_rows}
+
+        return {
+            "session_id": session_id,
+            "total_attacks": total_attacks,
+            "total_gold": total_gold,
+            "total_elixir": total_elixir,
+            "total_dark": total_dark,
+            "gold_per_hour": round(total_gold / eff_hours, 1) if eff_hours > 0.0 else 0.0,
+            "elixir_per_hour": round(total_elixir / eff_hours, 1) if eff_hours > 0.0 else 0.0,
+            "dark_per_hour": round(total_dark / eff_hours, 1) if eff_hours > 0.0 else 0.0,
+            "avg_duration_s": avg_dur,
+            "avg_next_count": avg_next,
+            "elapsed_hours": round(eff_hours, 4),
+            "end_reasons": end_reasons,
+            "stop_reason": stop_reason,
+        }
+
+    def get_session_summary(
+        self,
+        session_id: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Retorna métricas agregadas de la sesión indicada (o la más reciente) en solo lectura."""
+        if self.db_path != ":memory:" and not os.path.exists(self.db_path):
+            return self._empty_summary(session_id=session_id)
+        try:
+            with self._connect(read_only=True) as conn:
+                if session_id is None:
+                    s_row = conn.execute(
+                        "SELECT * FROM sessions ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                else:
+                    s_row = conn.execute(
+                        "SELECT * FROM sessions WHERE id = ?", (int(session_id),)
+                    ).fetchone()
+
+                if s_row is None:
+                    return self._empty_summary(session_id=session_id)
+
+                sid = int(s_row["id"])
+                cur_ts = float(now if now is not None else time.time())
+                end_ts = float(s_row["end_ts"]) if s_row["end_ts"] is not None else cur_ts
+                start_ts = float(s_row["start_ts"])
+                elapsed_hours = max(0.0, end_ts - start_ts) / 3600.0
+                return self._aggregate_attacks(
+                    conn,
+                    session_id=sid,
+                    elapsed_hours=elapsed_hours if elapsed_hours > 0.0 else None,
+                    stop_reason=s_row["stop_reason"],
+                )
+        except Exception as exc:
+            log.debug("Lectura de resumen de sesión omitida (%s): %s", self.db_path, exc)
+            return self._empty_summary(session_id=session_id)
+
+    def get_historical_summary(self, now: float | None = None) -> dict[str, Any]:
+        """Retorna métricas agregadas acumuladas de toda la base de datos en solo lectura."""
+        if self.db_path != ":memory:" and not os.path.exists(self.db_path):
+            return self._empty_summary()
+        try:
+            with self._connect(read_only=True) as conn:
+                cur_ts = float(now if now is not None else time.time())
+                s_row = conn.execute(
+                    """
+                    SELECT COALESCE(
+                               SUM(
+                                   CASE
+                                       WHEN COALESCE(end_ts, ?) > start_ts
+                                       THEN COALESCE(end_ts, ?) - start_ts
+                                       ELSE 0.0
+                                   END
+                               ),
+                               0.0
+                           ) AS total_s
+                      FROM sessions
+                    """,
+                    (cur_ts, cur_ts),
+                ).fetchone()
+                sess_hours = (float(s_row["total_s"]) / 3600.0) if s_row else 0.0
+                return self._aggregate_attacks(
+                    conn,
+                    session_id=None,
+                    elapsed_hours=sess_hours if sess_hours > 0.0 else None,
+                )
+        except Exception as exc:
+            log.debug("Lectura de resumen histórico omitida (%s): %s", self.db_path, exc)
+            return self._empty_summary()
+
+    def get_dashboard_metrics(
+        self,
+        session_id: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Obtiene en una sola lectura el resumen de sesión actual y el acumulado histórico."""
+        return {
+            "session": self.get_session_summary(session_id=session_id, now=now),
+            "historical": self.get_historical_summary(now=now),
+        }

@@ -187,6 +187,60 @@ class TestTelemetrySQLite(unittest.TestCase):
             self.assertEqual(attacks[0]["strategy"], "edrag_rush")
             self.assertEqual(attacks[0]["end_reason"], "target_destruction")
 
+    def test_aggregated_metrics_empty_and_populated_readonly(self):
+        """Valida métricas agregadas (sesión e histórico) y manejo limpio de BD inexistente o vacía."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_db = os.path.join(tmpdir, "missing.db")
+            ro_missing = Telemetry(db_path=missing_db, read_only=True)
+            dash_missing = ro_missing.get_dashboard_metrics()
+            self.assertFalse(os.path.exists(missing_db))
+            self.assertEqual(dash_missing["session"]["total_attacks"], 0)
+            self.assertEqual(dash_missing["historical"]["gold_per_hour"], 0.0)
+            self.assertEqual(dash_missing["historical"]["end_reasons"], {})
+
+            db_path = os.path.join(tmpdir, "telemetry.db")
+            tel = Telemetry(db_path=db_path)
+            # BD recién creada sin ataques
+            empty_hist = tel.get_historical_summary()
+            self.assertEqual(empty_hist["total_attacks"], 0)
+            self.assertEqual(empty_hist["avg_duration_s"], 0.0)
+
+            # Sesión 1 (1 hora exacta): 2 ataques
+            s1 = tel.start_session(start_ts=1000.0)
+            tel.record_attack("sneaky_farming", 600_000, 400_000, 3_000, 20.0, 40.0, 2, "early_loot_exit", ts=1500.0, session_id=s1)
+            tel.record_attack("sneaky_farming", 400_000, 200_000, 1_000, 40.0, 55.0, 6, "low_loot_stalled", ts=3000.0, session_id=s1)
+            tel.end_session(s1, stop_reason="max_attacks_reached", total_attacks=2, total_gold=1_000_000, total_elixir=600_000, total_dark=4_000, end_ts=4600.0)
+
+            # Sesión 2 (1 hora exacta): 1 ataque
+            s2 = tel.start_session(start_ts=5000.0)
+            tel.record_attack("edrag_rush", 800_000, 800_000, 6_000, 60.0, 72.0, 1, "low_loot_stalled", ts=6000.0, session_id=s2)
+            tel.end_session(s2, stop_reason="target_gold_reached", total_attacks=1, total_gold=800_000, total_elixir=800_000, total_dark=6_000, end_ts=8600.0)
+
+            ro_tel = Telemetry(db_path=db_path, read_only=True)
+            dash = ro_tel.get_dashboard_metrics()
+
+            # Sesión actual = s2 (1 hora)
+            sess = dash["session"]
+            self.assertEqual(sess["session_id"], s2)
+            self.assertEqual(sess["total_attacks"], 1)
+            self.assertEqual(sess["total_gold"], 800_000)
+            self.assertAlmostEqual(sess["gold_per_hour"], 800_000.0, places=1)
+            self.assertEqual(sess["stop_reason"], "target_gold_reached")
+            self.assertEqual(sess["end_reasons"], {"low_loot_stalled": 1})
+
+            # Histórico = s1 + s2 (2 horas totales, 3 ataques)
+            hist = dash["historical"]
+            self.assertEqual(hist["total_attacks"], 3)
+            self.assertEqual(hist["total_gold"], 1_800_000)
+            self.assertEqual(hist["total_elixir"], 1_400_000)
+            self.assertEqual(hist["total_dark"], 10_000)
+            self.assertAlmostEqual(hist["gold_per_hour"], 900_000.0, places=1)
+            self.assertAlmostEqual(hist["elixir_per_hour"], 700_000.0, places=1)
+            self.assertAlmostEqual(hist["dark_per_hour"], 5_000.0, places=1)
+            self.assertAlmostEqual(hist["avg_duration_s"], 40.0, places=2)
+            self.assertAlmostEqual(hist["avg_next_count"], 3.0, places=2)
+            self.assertEqual(hist["end_reasons"], {"low_loot_stalled": 2, "early_loot_exit": 1})
+
 
 class TestSessionLimitsAndHumanBreaks(unittest.TestCase):
     """Verifica disparo de session_limits y aislamiento estricto de human_breaks."""
