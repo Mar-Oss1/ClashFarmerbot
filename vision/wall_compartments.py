@@ -1157,9 +1157,11 @@ def optimize_jumps(
         candidates = candidates[:max_candidates]
 
     t_search_start = time.perf_counter()
-    # Respetar el presupuesto total desde t_start para no exceder time_budget_sec bajo carga de CPU
+    # Garantizar un presupuesto mínimo efectivo para Beam Search aunque el preprocesamiento
+    # (ej. U-Net en 2400x1080) consuma parte importante de time_budget_sec.
     elapsed_before_search = t_search_start - t_start
-    loop_deadline = max(0.015, time_budget_sec - 0.030 - elapsed_before_search)
+    min_search_budget = min(0.080, max(0.045, time_budget_sec * 0.25))
+    loop_deadline = max(min_search_budget, time_budget_sec - 0.030 - elapsed_before_search)
 
     # Filtrar candidatos válidos:
     # A) Filtro de densidad de muro (is_valid_wall_centered_jump con core_radius=42, min_wall_pixels=30)
@@ -1272,7 +1274,7 @@ def optimize_jumps(
     total_states_evaluated = 0
 
     for depth in range(max_jumps):
-        if (time.perf_counter() - t_search_start) >= loop_deadline:
+        if depth > 0 and (time.perf_counter() - t_search_start) >= loop_deadline:
             log.warning("⏳ Presupuesto de tiempo excedido en Beam Search nivel %d (%.1f ms)", depth, (time.perf_counter() - t_search_start) * 1000.0)
             break
 

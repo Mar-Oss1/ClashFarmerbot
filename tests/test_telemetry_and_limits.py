@@ -156,6 +156,37 @@ class TestTelemetrySQLite(unittest.TestCase):
             self.assertEqual(sm.state, BotState.MAIN_VILLAGE)
             self.assertEqual(sm.ledger.attacks_completed, 1)
 
+    def test_record_attack_recovers_if_db_deleted_hot(self):
+        """Si se borra el archivo .db en caliente, record_attack recrea el esquema y guarda el registro."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "telemetry.db")
+            tel = Telemetry(db_path=db_path)
+            self.assertTrue(os.path.exists(db_path))
+
+            # Borrar el .db (y cualquier -wal/-shm) en caliente
+            for suffix in ("", "-wal", "-shm"):
+                p = db_path + suffix
+                if os.path.exists(p):
+                    os.remove(p)
+            self.assertFalse(os.path.exists(db_path))
+
+            ok = tel.record_attack(
+                strategy="edrag_rush",
+                loot_gold=450_000,
+                loot_elixir=510_000,
+                loot_dark=4_200,
+                duration_s=31.2,
+                destruction_pct=72.0,
+                next_count=2,
+                end_reason="target_destruction",
+            )
+            self.assertTrue(ok)
+            self.assertTrue(os.path.exists(db_path))
+            attacks = tel.get_attacks()
+            self.assertEqual(len(attacks), 1)
+            self.assertEqual(attacks[0]["strategy"], "edrag_rush")
+            self.assertEqual(attacks[0]["end_reason"], "target_destruction")
+
 
 class TestSessionLimitsAndHumanBreaks(unittest.TestCase):
     """Verifica disparo de session_limits y aislamiento estricto de human_breaks."""

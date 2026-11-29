@@ -189,7 +189,7 @@
       "morph_kernel_size": 5,
       "candidate_step": 20,
       "min_marginal_gain": 0.25,
-      "time_budget_sec": 0.45,
+      "time_budget_sec": 0.70,
       "use_wall_seg": true,
       "wall_seg_model_path": "models/wall_seg.onnx",
       "wall_seg_conf": 0.25,

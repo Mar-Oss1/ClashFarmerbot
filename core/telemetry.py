@@ -91,10 +91,22 @@ class Telemetry:
             log.warning("⚠️ Error consultando journal_mode en telemetría: %s", exc)
             return ""
 
+    def _run_with_schema_recovery(self, op):
+        """Ejecuta `op()`; si falta la tabla tras borrado externo, reinicializa el esquema y reintenta 1 vez."""
+        try:
+            return op()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                log.warning("⚠️ Tabla ausente en telemetría (%s); reinicializando esquema y reintentando...", exc)
+                self._init_db()
+                return op()
+            raise
+
     def start_session(self, start_ts: float | None = None) -> int | None:
         """Crea un registro de sesión y retorna su ID (o None si falla)."""
         ts_val = float(start_ts if start_ts is not None else time.time())
-        try:
+
+        def _op() -> int | None:
             with self._connect() as conn:
                 cur = conn.execute(
                     """
@@ -104,6 +116,9 @@ class Telemetry:
                     (ts_val,),
                 )
                 return int(cur.lastrowid) if cur.lastrowid is not None else None
+
+        try:
+            return self._run_with_schema_recovery(_op)
         except Exception as exc:
             log.warning("⚠️ Fallo registrando inicio de sesión en telemetría: %s", exc)
             return None
@@ -121,7 +136,8 @@ class Telemetry:
     ) -> bool:
         """Cierra una sesión existente o inserta el resumen si no existía ID previo."""
         end_val = float(end_ts if end_ts is not None else time.time())
-        try:
+
+        def _op() -> bool:
             with self._connect() as conn:
                 if session_id is not None:
                     cur = conn.execute(
@@ -166,6 +182,9 @@ class Telemetry:
                     ),
                 )
             return True
+
+        try:
+            return bool(self._run_with_schema_recovery(_op))
         except Exception as exc:
             log.warning("⚠️ Fallo cerrando sesión en telemetría: %s", exc)
             return False
@@ -186,7 +205,8 @@ class Telemetry:
         """Registra un ataque completado o abortado sin bloquear ni propagar excepciones."""
         ts_val = float(ts if ts is not None else time.time())
         pct_val = float(destruction_pct) if destruction_pct is not None else None
-        try:
+
+        def _op() -> bool:
             with self._connect() as conn:
                 conn.execute(
                     """
@@ -211,6 +231,9 @@ class Telemetry:
                     ),
                 )
             return True
+
+        try:
+            return bool(self._run_with_schema_recovery(_op))
         except Exception as exc:
             log.warning("⚠️ Fallo registrando ataque en telemetría (flujo continúa): %s", exc)
             return False
