@@ -111,6 +111,8 @@ class EDragStrategy:
         self.delay_jitter_spread = float(cfg.get("delay_jitter_spread", 0.12))
 
         self._last_detections = []
+        self._last_yolo_ok: bool | None = None
+        self._yolo_circuit_open: bool = False
         self._last_edge_scores: dict[str, float] = {}
         self.selected_edge = self.default_edge
         self._damage_reader = None
@@ -344,16 +346,22 @@ class EDragStrategy:
         default_edge = self.default_edge
         active_dets = detections
 
-        if active_dets is None and screen is not None:
+        if getattr(self, "_yolo_circuit_open", False):
+            log.info("🛡️ Circuit Breaker YOLO activo: usando respaldo ciego en '%s'.", default_edge)
+            self._last_yolo_ok = None
+        elif active_dets is None and screen is not None:
             try:
                 from vision.yolo_detector import get_detector
                 detector = get_detector()
                 if detector and detector.is_ready():
                     raw_dets = detector.detect(screen)
                     active_dets = raw_dets
+                    self._last_yolo_ok = bool(raw_dets)
                 else:
+                    self._last_yolo_ok = False
                     log.warning("⚠️ YOLO no disponible o no inicializado. Activando respaldo ciego en %s.", default_edge)
             except Exception as e:
+                self._last_yolo_ok = False
                 log.warning("⚠️ Error al ejecutar detector YOLO (%s). Activando respaldo ciego en %s.", e, default_edge)
                 active_dets = None
 

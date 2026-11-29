@@ -313,5 +313,27 @@
   "debug": {
     "search_only": false,
     "save_debug_images": true
+  },
+  "session_limits": {
+    "max_attacks": 0,
+    "max_duration_min": 0,
+    "target_gold": 0,
+    "target_elixir": 0,
+    "target_dark": 0
+  },
+  "human_breaks": {
+    "enabled": true,
+    "interval_min_range": [
+      35,
+      50
+    ],
+    "duration_min_range": [
+      3,
+      8
+    ]
+  },
+  "circuit_breaker": {
+    "max_consecutive_failures": 3,
+    "safe_pause_sec": 5
   }
 }

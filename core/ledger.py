@@ -281,13 +281,13 @@ class Ledger:
                     self.rss_start_session[k] = rss[k]
                     self.rss_current[k] = rss[k]
 
-    def record_post_attack(self, new_rss: dict[str, int]):
+    def record_post_attack(self, new_rss: dict[str, int]) -> dict[str, int]:
         self.attacks_completed += 1
+        gain = {"gold": 0, "elixir": 0, "dark_elixir": 0}
         if not any(new_rss.values()):
             log.warning("⚠️ No se pudieron leer recursos propios tras el ataque (valores en 0).")
-            return
+            return gain
 
-        gain = {"gold": 0, "elixir": 0, "dark_elixir": 0}
         if any(self.rss_current.values()):
             for k in ("gold", "elixir", "dark_elixir"):
                 # Si el valor anterior era 0 pero el nuevo es alto, fue un fallo de OCR previo, no botín ganado
@@ -317,6 +317,7 @@ class Ledger:
             f"{self.total_profit['elixir']:,}",
             f"{self.total_profit['dark_elixir']:,}",
         )
+        return gain
 
     def get_wall_upgrade_resource(
         self,

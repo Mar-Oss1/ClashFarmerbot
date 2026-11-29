@@ -8,6 +8,7 @@ Estrategia de ataque con barridos calibrados según el flujo:
 5. Barrido del flanco opuesto extendido.
 6. Separación deliberada entre cada acción para garantizar detección confiable.
 """
+import math
 import random
 import time
 import cv2
@@ -162,6 +163,238 @@ CANONICAL_RX_GRASS = 955.0
 CANONICAL_RY_GRASS = 715.0
 
 
+def _get_sneaky_border_offset_px(settings_cfg: dict | None = None) -> float:
+    """Retorna el margen configurado hacia afuera del borde exterior para duendes."""
+    cfg = settings_cfg if settings_cfg is not None else SETTINGS
+    raw = cfg.get("attack", {}).get("sneaky_border_offset_px", 16.0)
+    try:
+        return max(4.0, float(raw))
+    except (TypeError, ValueError):
+        return 16.0
+
+
+def _sanitize_deploy_mask(deploy_mask: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """
+    Valida y sanea una máscara de DeployZoneDetector (1=prohibido, 0=desplegable, 255=desconocido).
+    Retorna (sanitized_mask, known_mask, dist_to_red) o None si la máscara no es válida.
+    """
+    if deploy_mask is None or not isinstance(deploy_mask, np.ndarray) or deploy_mask.ndim != 2 or deploy_mask.size == 0:
+        return None
+    h, w = deploy_mask.shape[:2]
+    known_mask = deploy_mask != 255
+    raw_binary = np.where(deploy_mask == 0, 0, 1).astype(np.uint8)
+    if float(np.mean(raw_binary == 0)) < 0.02 or not np.any(raw_binary == 1):
+        return None
+
+    try:
+        from vision.deploy_zone_detector import DeployZoneDetector
+        sanitized = DeployZoneDetector._fill_enclosed_holes(raw_binary)
+    except Exception:
+        sanitized = raw_binary
+
+    if float(np.mean(sanitized == 0)) < 0.02 or not np.any(sanitized == 1):
+        return None
+
+    dist_to_red = cv2.distanceTransform((sanitized == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    return sanitized, known_mask, dist_to_red
+
+
+def snap_ray_to_deploy_mask_border(
+    target_pt: tuple[float, float],
+    anchor_pt: tuple[float, float] | None,
+    deploy_mask: np.ndarray | None,
+    offset_px: float | None = None,
+    safe_bounds: tuple[int, int, int, int] | None = None,
+    hud_mask: np.ndarray | None = None,
+    all_detections: list | None = None,
+    zone_name: str = "CENTRO",
+    prepared_mask: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> tuple[int, int] | None:
+    """
+    Proyecta un rayo desde `target_pt` hacia afuera (en dirección `target_pt - anchor_pt`)
+    y toma el primer punto legal del borde exterior de `deploy_mask` más `offset_px`
+    (`sneaky_border_offset_px`), respetando siempre límites de pantalla y HUD.
+    Retorna None si la máscara es inválida o falla la proyección.
+    """
+    prep = prepared_mask if prepared_mask is not None else _sanitize_deploy_mask(deploy_mask)
+    if prep is None:
+        return None
+    sanitized, known_mask, dist_to_red = prep
+    h, w = sanitized.shape[:2]
+
+    eff_offset = max(4.0, float(offset_px if offset_px is not None else _get_sneaky_border_offset_px()))
+    min_clearance = min(8.0, max(4.0, eff_offset * 0.5))
+
+    if safe_bounds is None:
+        safe_y_min = int(SETTINGS.get("attack", {}).get("safe_drop_y_min", 138))
+        safe_y_max = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", 750))
+        safe_bounds = (120, safe_y_min, max(120, w - 120), min(h - 1, safe_y_max))
+    xmin = max(0, int(safe_bounds[0]))
+    ymin = max(0, int(safe_bounds[1]))
+    xmax = min(w - 1, int(safe_bounds[2]))
+    ymax = min(h - 1, int(safe_bounds[3]))
+    if xmax <= xmin or ymax <= ymin:
+        return None
+
+    active_hud = hud_mask if (hud_mask is not None and hud_mask.shape[:2] == (h, w)) else get_battle_hud_mask(
+        h, w, include_drop_safe_strip=True
+    )
+
+    norm_zone = (zone_name or "CENTRO").strip().upper()
+    if anchor_pt is not None and norm_zone != "CENTRO":
+        cx, cy = float(anchor_pt[0]), float(anchor_pt[1])
+    elif norm_zone == "CENTRO" and float(np.mean(sanitized == 1)) >= 0.02:
+        M = cv2.moments(sanitized)
+        if M["m00"] > 0:
+            cx, cy = float(M["m10"] / M["m00"]), float(M["m01"] / M["m00"])
+        else:
+            cx, cy = (float(anchor_pt[0]), float(anchor_pt[1])) if anchor_pt is not None else CANONICAL_CENTER
+    elif anchor_pt is not None:
+        cx, cy = float(anchor_pt[0]), float(anchor_pt[1])
+    else:
+        cx, cy = CANONICAL_CENTER
+
+    tx, ty = float(target_pt[0]), float(target_pt[1])
+    dx, dy = tx - cx, ty - cy
+    dist = math.hypot(dx, dy)
+    if dist < 1e-3:
+        ux, uy = 0.0, 1.0
+    else:
+        ux, uy = dx / dist, dy / dist
+
+    det_boxes: list[tuple[int, int, int, int]] = []
+    if all_detections:
+        for det in all_detections:
+            if hasattr(det, "bbox_xyxy"):
+                bx1, by1, bx2, by2 = det.bbox_xyxy
+            else:
+                dcx, dcy = det.center
+                bx1, by1, bx2, by2 = dcx - 25, dcy - 25, dcx + 25, dcy + 25
+            det_boxes.append((int(bx1) - 6, int(by1) - 6, int(bx2) + 6, int(by2) + 6))
+
+    def _in_building(qx: int, qy: int) -> bool:
+        for bx1, by1, bx2, by2 in det_boxes:
+            if bx1 <= qx <= bx2 and by1 <= qy <= by2:
+                return True
+        return False
+
+    def _is_legal(qx: int, qy: int, req_clearance: float) -> bool:
+        if not (xmin <= qx <= xmax and ymin <= qy <= ymax):
+            return False
+        if not known_mask[qy, qx]:
+            return False
+        if active_hud[qy, qx] > 0:
+            return False
+        if sanitized[qy, qx] != 0:
+            return False
+        if float(dist_to_red[qy, qx]) < req_clearance:
+            return False
+        if _in_building(qx, qy):
+            return False
+        return True
+
+    max_t = int(math.ceil(math.hypot(w, h)))
+
+    def _sample(t_val: float) -> tuple[int, int]:
+        return int(round(tx + t_val * ux)), int(round(ty + t_val * uy))
+
+    # Muestrear el rayo paso a 1px hasta salir de pantalla
+    t = 0.0
+    entered_screen = False
+    t_last_forbidden: float | None = None
+
+    while t <= max_t:
+        px, py = _sample(t)
+        in_img = 0 <= px < w and 0 <= py < h
+        if in_img:
+            entered_screen = True
+        elif entered_screen:
+            break
+
+        if in_img:
+            if not known_mask[py, px]:
+                # No atravesar zonas desconocidas sin confirmar
+                t += 1.0
+                continue
+            is_forb = (sanitized[py, px] != 0) or _in_building(px, py)
+            if is_forb:
+                t_last_forbidden = t
+                t += 1.0
+                continue
+
+            # Estamos en píxel desplegable (sanitized == 0 y fuera de edificios).
+            # Si veníamos desde dentro (o había obstáculo previo), t_last_forbidden marca el borde exterior.
+            if t_last_forbidden is not None:
+                t_cand = t_last_forbidden + eff_offset
+            else:
+                # El punto inicial ya estaba fuera de la máscara prohibida:
+                # asegurarse de que tampoco haya máscara prohibida más adelante en el rayo
+                # y garantizar al menos min_clearance desde la zona roja.
+                ahead_forb = False
+                for t_chk in range(int(t) + 1, min(max_t + 1, int(t) + 180)):
+                    ax, ay = _sample(float(t_chk))
+                    if not (0 <= ax < w and 0 <= ay < h):
+                        break
+                    if known_mask[ay, ax] and (sanitized[ay, ax] != 0 or _in_building(ax, ay)):
+                        ahead_forb = True
+                        t = float(t_chk)
+                        t_last_forbidden = t
+                        break
+                if ahead_forb:
+                    t += 1.0
+                    continue
+                if float(dist_to_red[py, px]) >= min_clearance:
+                    t_cand = t
+                else:
+                    t_cand = t + eff_offset
+
+            # Verificar que el segmento [t, t_cand] no vuelva a entrar en zona prohibida
+            reentered_t: float | None = None
+            steps_seg = max(1, int(math.ceil(t_cand - t)))
+            for step_i in range(1, steps_seg + 1):
+                t_mid = min(t_cand, t + float(step_i))
+                mx, my = _sample(t_mid)
+                if not (0 <= mx < w and 0 <= my < h) or not known_mask[my, mx]:
+                    reentered_t = t_mid
+                    break
+                if sanitized[my, mx] != 0 or _in_building(mx, my):
+                    reentered_t = t_mid
+                    break
+
+            if reentered_t is not None:
+                t_last_forbidden = reentered_t
+                t = reentered_t + 1.0
+                continue
+
+            cx_i, cy_i = _sample(t_cand)
+            if _is_legal(cx_i, cy_i, min_clearance):
+                return (cx_i, cy_i)
+
+            # Si el rayo cruzó en ángulo muy rasante (distancia perpendicular < min_clearance), avanzar un poco más
+            if 0 <= cx_i < w and 0 <= cy_i < h and known_mask[cy_i, cx_i] and sanitized[cy_i, cx_i] == 0:
+                if xmin <= cx_i <= xmax and ymin <= cy_i <= ymax and active_hud[cy_i, cx_i] == 0:
+                    for extra in range(1, 25):
+                        ex_i, ey_i = _sample(t_cand + float(extra))
+                        if not (0 <= ex_i < w and 0 <= ey_i < h) or not known_mask[ey_i, ex_i]:
+                            break
+                        if sanitized[ey_i, ex_i] != 0 or _in_building(ex_i, ey_i):
+                            break
+                        if _is_legal(ex_i, ey_i, min_clearance):
+                            return (ex_i, ey_i)
+
+            # Si t_cand tocó el límite de pantalla/HUD estando ya sobre césped legal, retroceder hasta min_clearance
+            if t_last_forbidden is not None:
+                back_steps = int(math.floor(t_cand - t))
+                for back in range(1, back_steps + 1):
+                    bx_i, by_i = _sample(t_cand - float(back))
+                    if _is_legal(bx_i, by_i, min_clearance):
+                        return (bx_i, by_i)
+
+        t += 1.0
+
+    return None
+
+
 def compute_corridor_drop_geometry(
     center_pt: tuple[float, float],
     jump_pt: tuple[int, int],
@@ -169,15 +402,19 @@ def compute_corridor_drop_geometry(
     detections: list[Detection] | None = None,
     green_hull: np.ndarray | None = None,
     half_width: float = 38.0,
-    red_contour: np.ndarray | None = None
+    red_contour: np.ndarray | None = None,
+    deploy_mask: np.ndarray | None = None,
+    border_offset_px: float | None = None,
 ) -> tuple[tuple[int, int], list[tuple[int, int]]]:
     """
     Calcula el punto de drop garantizado sobre el césped legal exterior para un salto dado:
-    1. Si green_hull está disponible (calculado del filtro de zona roja), interseca el rayo con green_hull.
-    2. Si no, calcula la intersección con el rombo de césped exterior garantizado.
-    3. Asegura que el drop esté siempre más allá del edificio exterior más lejano en ese sector (+55px).
-    4. Genera un mini-barrido tangencial sobre el césped orientado hacia la brecha.
-    5. Aplica screen clamping dinámico evitando HUD buttons sin forzar invasión de la zona roja.
+    1. Si `deploy_mask` de DeployZoneDetector es válida, proyecta un rayo desde `jump_pt`
+       hacia afuera y toma el primer punto legal del borde exterior + `border_offset_px`.
+    2. Si `green_hull` está disponible (calculado del filtro de zona roja), interseca el rayo con green_hull.
+    3. Si no, calcula la intersección con el rombo de césped exterior garantizado.
+    4. Asegura que el drop esté siempre más allá del edificio exterior más lejano en ese sector (+55px).
+    5. Genera un mini-barrido tangencial sobre el césped orientado hacia la brecha.
+    6. Aplica screen clamping dinámico evitando HUD buttons sin forzar invasión de la zona roja.
     """
     import cv2
     import numpy as np
@@ -195,6 +432,58 @@ def compute_corridor_drop_geometry(
         ux, uy = dx / dist, dy / dist
 
     tx, ty = -uy, ux  # Vector tangencial ortogonal
+
+    # 0. Snapping directo al borde exterior de DeployZoneDetector si la máscara es válida
+    if deploy_mask is not None:
+        prep = _sanitize_deploy_mask(deploy_mask)
+        if prep is not None:
+            sanitized_m, known_m, dist_m = prep
+            scale_x_m, scale_y_m = w / 2400.0, h / 1080.0
+            safe_y_min_m = int(SETTINGS.get("attack", {}).get("safe_drop_y_min", 138) * scale_y_m)
+            safe_y_max_m = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", 750) * scale_y_m)
+            safe_bounds_m = (
+                int(round(120 * scale_x_m)),
+                max(0, safe_y_min_m),
+                min(w - 1, int(round(2280 * scale_x_m))),
+                min(h - 1, safe_y_max_m),
+            )
+            hud_m = get_battle_hud_mask(h, w, include_drop_safe_strip=True)
+            eff_off = float(border_offset_px if border_offset_px is not None else _get_sneaky_border_offset_px())
+            snapped = snap_ray_to_deploy_mask_border(
+                target_pt=(jx, jy),
+                anchor_pt=(cx, cy),
+                deploy_mask=deploy_mask,
+                offset_px=eff_off,
+                safe_bounds=safe_bounds_m,
+                hud_mask=hud_m,
+                all_detections=detections,
+                zone_name="CENTRO",
+                prepared_mask=prep,
+            )
+            if snapped is not None:
+                drop_x, drop_y = snapped
+                min_clr = min(8.0, max(4.0, eff_off * 0.5))
+
+                def _stroke_pt_legal(px_s: int, py_s: int) -> bool:
+                    if not (safe_bounds_m[0] <= px_s <= safe_bounds_m[2] and safe_bounds_m[1] <= py_s <= safe_bounds_m[3]):
+                        return False
+                    if hud_m[py_s, px_s] > 0:
+                        return False
+                    if not known_m[py_s, px_s] or sanitized_m[py_s, px_s] != 0:
+                        return False
+                    return float(dist_m[py_s, px_s]) >= min_clr
+
+                def _safe_tangential_endpoint(sign: float) -> tuple[int, int]:
+                    for hw in np.linspace(half_width, 0.0, 5):
+                        cand_sx = int(round(drop_x + sign * hw * tx))
+                        cand_sy = int(round(drop_y + sign * hw * ty))
+                        if _stroke_pt_legal(cand_sx, cand_sy):
+                            return (cand_sx, cand_sy)
+                    return (drop_x, drop_y)
+
+                p1 = _safe_tangential_endpoint(-1.0)
+                p2 = _safe_tangential_endpoint(1.0)
+                return (drop_x, drop_y), [p1, p2]
 
     def _finalize_safe_drop(t_candidate: float) -> tuple[tuple[int, int], list[tuple[int, int]]]:
         t_d = t_candidate
@@ -637,6 +926,8 @@ class DeploymentStrategy:
         self._heroes_deployed_in_battle: bool = False
         self._last_red_zone_bounced: bool = False
         self._active_zone_screen: np.ndarray | None = None
+        self._frozen_deploy_masks: dict[str, dict] = {}
+        self._combat_zones: set[str] = set()
         self._battle_slots: BattleBarSlots | None = None
         self._troop_inventory: dict[str, int] = {}
         self._battle_start_ts: float | None = None
@@ -1134,6 +1425,8 @@ class DeploymentStrategy:
                     settings_cfg=SETTINGS,
                 )
                 log.info("  🟢 Lanzando Hechizo de Salto en %s ((%d, %d))... (Remanente: %d)", name, jx, jy, self._troop_inventory.get("jump", 0) - 1)
+                if hasattr(self, "_combat_zones"):
+                    self._combat_zones.add((zone_name or "CENTRO").strip().upper())
                 self.device.tap(jx, jy)
                 self._troop_inventory["jump"] -= 1
                 cast_count += 1
@@ -1158,6 +1451,8 @@ class DeploymentStrategy:
                     haste_y = int(round(drop_y + 0.50 * (target_core.center[1] - drop_y)))
                     if self._ensure_spell_selected("haste"):
                         log.info("🚀 [HASTE] Lanzando Hechizo de Aceleración en corredor hacia %s en ((%d, %d))... (Remanente: %d)", target_core.cls_name, haste_x, haste_y, self._troop_inventory.get("haste", 0) - 1)
+                        if hasattr(self, "_combat_zones"):
+                            self._combat_zones.add((zone_name or "CENTRO").strip().upper())
                         self.device.tap(haste_x, haste_y)
                         self._troop_inventory["haste"] -= 1
                         time.sleep(random.uniform(0.28, 0.38))
@@ -1343,10 +1638,18 @@ class DeploymentStrategy:
         # Parche de referencia en el centro de pan_img (100% terreno de aldea, 0% HUD)
         tx1, ty1, tx2, ty2 = int(w * 0.36), int(h * 0.34), int(w * 0.64), int(h * 0.66)
         tpl = cv2.cvtColor(pan_img[ty1:ty2, tx1:tx2], cv2.COLOR_BGR2GRAY)
+        if (
+            center_img.shape == pan_img.shape
+            and float(np.std(tpl)) > 1.0
+            and np.array_equal(center_img, pan_img)
+        ):
+            return (0, 0)
 
         # Área de búsqueda en center_img (excluyendo HUD superior e inferior)
         sy1, sy2 = int(h * 0.08), int(h * 0.88)
         search_roi = cv2.cvtColor(center_img[sy1:sy2, :], cv2.COLOR_BGR2GRAY)
+        if float(np.std(tpl)) < 2.0 or float(np.std(search_roi)) < 2.0:
+            return None
 
         res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
@@ -1361,6 +1664,295 @@ class DeploymentStrategy:
         dx = matched_x - tx1
         dy = matched_y - ty1
         return dx, dy
+
+    @staticmethod
+    def _translate_point_by_shift(pt: tuple[float, float], dx: int, dy: int) -> tuple[int, int]:
+        """Traslada un punto del encuadre de referencia al nuevo encuadre dado `coord_ref = coord_cur + (dx, dy)`."""
+        return int(round(float(pt[0]) - float(dx))), int(round(float(pt[1]) - float(dy)))
+
+    @staticmethod
+    def _translate_mask_by_shift(
+        mask: np.ndarray,
+        dx: int,
+        dy: int,
+        fill_value: int = 255,
+        exclude_hud: bool = True,
+    ) -> np.ndarray:
+        """
+        Traslada una máscara binaria del encuadre de referencia al nuevo encuadre
+        usando `coord_ref = coord_cur + (dx, dy)`. Los píxeles fuera de traslape o
+        ocultos bajo HUD opaco en el frame de referencia se marcan con `fill_value`.
+        """
+        h, w = mask.shape[:2]
+        src = mask.astype(np.uint8, copy=True)
+        if exclude_hud:
+            ref_hud = get_battle_hud_mask(h, w, include_drop_safe_strip=False)
+            src[ref_hud > 0] = int(fill_value)
+        if dx == 0 and dy == 0:
+            return src
+        M = np.float32([[1.0, 0.0, float(-dx)], [0.0, 1.0, float(-dy)]])
+        return cv2.warpAffine(
+            src,
+            M,
+            (w, h),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=int(fill_value),
+        )
+
+    @staticmethod
+    def _get_ready_deploy_zone_detector(dz=None):
+        if dz is not None:
+            return dz if getattr(dz, "is_ready", lambda: False)() else None
+        try:
+            from vision.deploy_zone_detector import get_deploy_zone_detector
+            det = get_deploy_zone_detector()
+            if det and det.is_ready():
+                return det
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _dz_has_valid_mask(dz, screen: np.ndarray | None) -> bool:
+        if dz is None:
+            return False
+        if hasattr(dz, "has_valid_mask"):
+            try:
+                return bool(dz.has_valid_mask(screen))
+            except Exception:
+                return False
+        return getattr(dz, "last_mask", None) is not None and (
+            screen is None or dz.matches_frame(screen)
+        )
+
+    def _freeze_clean_deploy_mask(
+        self,
+        screen: np.ndarray | None,
+        zone_name: str = "CENTRO",
+        dz=None,
+        force: bool = False,
+    ) -> np.ndarray | None:
+        """
+        Captura y congela la máscara limpia de DeployZoneDetector para `zone_name`
+        ANTES de lanzar hechizos o tropas (evitando corrupción por brillos de Jump/Haste).
+        Si la vista es un flanco tras paneo y existe máscara limpia congelada de CENTRO,
+        combina la región solapada limpia trasladada por el shift real con el borde nuevo.
+        """
+        if not hasattr(self, "_frozen_deploy_masks"):
+            self._frozen_deploy_masks = {}
+        if not hasattr(self, "_combat_zones"):
+            self._combat_zones = set()
+
+        zone_key = (zone_name or "CENTRO").strip().upper()
+        existing = self._frozen_deploy_masks.get(zone_key)
+        if existing is not None and not force:
+            return existing.get("mask")
+        if zone_key in self._combat_zones and not force:
+            return existing.get("mask") if existing is not None else None
+
+        dz_obj = self._get_ready_deploy_zone_detector(dz)
+        mode = SETTINGS.get("attack", {}).get("boundary_detection_mode", "deploy_zone_finder")
+
+        pan_mask: np.ndarray | None = None
+        if dz_obj is not None and screen is not None:
+            has_valid = self._dz_has_valid_mask(dz_obj, screen)
+            if (
+                not has_valid
+                and mode in ("deploy_zone_finder", "ai", "ai_deploy_zone")
+                and (np.any(screen) or type(dz_obj).__name__ != "DeployZoneDetector")
+            ):
+                try:
+                    dz_obj.predict_mask(screen)
+                    has_valid = self._dz_has_valid_mask(dz_obj, screen)
+                except Exception:
+                    has_valid = False
+            if has_valid and isinstance(getattr(dz_obj, "last_mask", None), np.ndarray):
+                pan_mask = dz_obj.last_mask.copy()
+
+        # En flancos paneados, proteger el solape con CENTRO usando su máscara limpia congelada
+        center_entry = self._frozen_deploy_masks.get("CENTRO") if zone_key != "CENTRO" else None
+        final_mask = pan_mask
+        if (
+            center_entry is not None
+            and screen is not None
+            and center_entry.get("screen") is not None
+            and isinstance(center_entry.get("mask"), np.ndarray)
+        ):
+            shift = self._compute_exact_camera_shift(center_entry["screen"], screen)
+            if shift is not None:
+                dx, dy = shift
+                shifted_center = self._translate_mask_by_shift(
+                    center_entry["mask"], dx, dy, fill_value=255, exclude_hud=True
+                )
+                known_overlap = shifted_center != 255
+                if pan_mask is not None and pan_mask.shape == shifted_center.shape:
+                    final_mask = np.where(known_overlap, shifted_center, pan_mask).astype(np.uint8)
+                else:
+                    final_mask = shifted_center
+
+        if final_mask is None:
+            return None
+
+        self._frozen_deploy_masks[zone_key] = {
+            "mask": final_mask.copy(),
+            "screen": screen.copy() if isinstance(screen, np.ndarray) else None,
+            "detector": dz_obj,
+        }
+        return self._frozen_deploy_masks[zone_key]["mask"]
+
+    def _resolve_deploy_mask_for_screen(
+        self,
+        screen: np.ndarray | None,
+        zone_name: str = "CENTRO",
+        dz=None,
+    ) -> tuple[np.ndarray | None, object | None]:
+        """
+        Retorna `(mask_para_encuadre, detector)` priorizando la máscara limpia congelada.
+        Si el encuadre cambió tras un paneo o desplazamiento de cámara, traslada la máscara
+        congelada usando el desplazamiento real `_compute_exact_camera_shift`.
+        """
+        if not hasattr(self, "_frozen_deploy_masks"):
+            self._frozen_deploy_masks = {}
+        if not hasattr(self, "_combat_zones"):
+            self._combat_zones = set()
+
+        zone_key = (zone_name or "CENTRO").strip().upper()
+        dz_obj = self._get_ready_deploy_zone_detector(dz)
+        entry = self._frozen_deploy_masks.get(zone_key)
+
+        if entry is not None and isinstance(entry.get("mask"), np.ndarray):
+            ref_screen = entry.get("screen")
+            ref_mask = entry["mask"]
+            det_ref = dz_obj if dz_obj is not None else entry.get("detector")
+            if (
+                screen is None
+                or ref_screen is None
+                or (screen.shape == ref_screen.shape and np.array_equal(screen, ref_screen))
+            ):
+                return ref_mask, det_ref
+
+            shift = self._compute_exact_camera_shift(ref_screen, screen)
+            if shift is not None:
+                dx, dy = shift
+                shifted = self._translate_mask_by_shift(
+                    ref_mask, dx, dy, fill_value=255, exclude_hud=(dx != 0 or dy != 0)
+                )
+                if dz_obj is not None and self._dz_has_valid_mask(dz_obj, screen):
+                    live_m = dz_obj.last_mask
+                    if isinstance(live_m, np.ndarray) and live_m.shape == shifted.shape:
+                        shifted = np.where(shifted != 255, shifted, live_m).astype(np.uint8)
+                return shifted, det_ref
+
+            # En combate activo de esta zona sin matchTemplate válido, mantener máscara congelada
+            if zone_key in self._combat_zones:
+                return ref_mask, det_ref
+
+        # Intentar congelar si aún no hay combate en esta zona y la máscara actual es válida
+        if zone_key not in self._combat_zones and dz_obj is not None:
+            if self._dz_has_valid_mask(dz_obj, screen) and isinstance(getattr(dz_obj, "last_mask", None), np.ndarray):
+                frozen = self._freeze_clean_deploy_mask(screen, zone_name=zone_key, dz=dz_obj)
+                if frozen is not None:
+                    return frozen, dz_obj
+
+        # Si hay máscara congelada de CENTRO y el encuadre actual es un paneo, trasladar máscara de CENTRO
+        center_entry = self._frozen_deploy_masks.get("CENTRO")
+        if (
+            center_entry is not None
+            and screen is not None
+            and center_entry.get("screen") is not None
+            and isinstance(center_entry.get("mask"), np.ndarray)
+        ):
+            shift = self._compute_exact_camera_shift(center_entry["screen"], screen)
+            if shift is not None:
+                dx, dy = shift
+                shifted_c = self._translate_mask_by_shift(
+                    center_entry["mask"], dx, dy, fill_value=255, exclude_hud=(dx != 0 or dy != 0)
+                )
+                det_ref = dz_obj if dz_obj is not None else center_entry.get("detector")
+                return shifted_c, det_ref
+
+        # Último recurso: si dz tiene máscara válida directamente para `screen`
+        if dz_obj is not None and self._dz_has_valid_mask(dz_obj, screen):
+            lm = getattr(dz_obj, "last_mask", None)
+            if isinstance(lm, np.ndarray):
+                return lm, dz_obj
+
+        return None, None
+
+    def _translate_and_validate_drop_for_screen(
+        self,
+        drop_pt: tuple[int, int],
+        ref_screen: np.ndarray | None,
+        cur_screen: np.ndarray | None,
+        zone_name: str = "CENTRO",
+        anchor_pt: tuple[float, float] | None = None,
+        safe_bounds: tuple[int, int, int, int] | None = None,
+        hud_mask: np.ndarray | None = None,
+    ) -> tuple[tuple[int, int], np.ndarray | None]:
+        """
+        Si tras un paneo cambia el encuadre entre `ref_screen` y `cur_screen`, traslada `drop_pt`
+        y la máscara congelada con el desplazamiento real y valida que caiga en píxel desplegable.
+        """
+        mask, dz_obj = self._resolve_deploy_mask_for_screen(cur_screen, zone_name=zone_name)
+        tx, ty = int(round(drop_pt[0])), int(round(drop_pt[1]))
+        if ref_screen is not None and cur_screen is not None:
+            shift = self._compute_exact_camera_shift(ref_screen, cur_screen)
+            if shift is not None:
+                tx, ty = self._translate_point_by_shift(drop_pt, shift[0], shift[1])
+
+        h, w = (
+            cur_screen.shape[:2]
+            if isinstance(cur_screen, np.ndarray) and cur_screen.ndim >= 2
+            else (mask.shape[:2] if isinstance(mask, np.ndarray) else (1080, 2400))
+        )
+        if safe_bounds is None:
+            safe_y_max = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", self._SAFE_Y_MAX))
+            safe_bounds = (self._SAFE_X_MIN, self._SAFE_Y_MIN, self._SAFE_X_MAX, safe_y_max)
+        active_hud = hud_mask if hud_mask is not None else get_battle_hud_mask(h, w, include_drop_safe_strip=True)
+
+        offset_px = _get_sneaky_border_offset_px()
+        legal_margin = min(8, max(4, int(round(offset_px * 0.5))))
+        in_bounds = safe_bounds[0] <= tx <= safe_bounds[2] and safe_bounds[1] <= ty <= safe_bounds[3]
+        in_hud = 0 <= ty < h and 0 <= tx < w and active_hud[ty, tx] > 0
+
+        if mask is not None and isinstance(mask, np.ndarray):
+            prep = _sanitize_deploy_mask(mask)
+            is_dep = (
+                in_bounds
+                and not in_hud
+                and 0 <= ty < mask.shape[0]
+                and 0 <= tx < mask.shape[1]
+                and mask[ty, tx] == 0
+                and (
+                    dz_obj is None
+                    or dz_obj.is_point_deployable(tx, ty, mask=np.where(mask == 0, 0, 1).astype(np.uint8), safety_margin_px=legal_margin)
+                )
+            )
+            if not is_dep and prep is not None:
+                snapped = snap_ray_to_deploy_mask_border(
+                    target_pt=(tx, ty),
+                    anchor_pt=anchor_pt,
+                    deploy_mask=mask,
+                    offset_px=offset_px,
+                    safe_bounds=safe_bounds,
+                    hud_mask=active_hud,
+                    zone_name=zone_name,
+                    prepared_mask=prep,
+                )
+                if snapped is not None:
+                    return snapped, mask
+                if dz_obj is not None:
+                    px, py = dz_obj.find_closest_deployable_point(
+                        tx, ty, margin_px=max(10, int(round(offset_px))),
+                        mask=np.where(mask == 0, 0, 1).astype(np.uint8),
+                        safe_bounds=safe_bounds,
+                    )
+                    return (px, py), mask
+
+        tx = int(np.clip(tx, safe_bounds[0], safe_bounds[2]))
+        ty = int(np.clip(ty, safe_bounds[1], safe_bounds[3]))
+        return (tx, ty), mask
 
     def _wait_after_pan(self, fallback_sec: float = 0.50):
         if not getattr(self.device, "is_mock", False) and hasattr(self.device, "wait_camera_settled"):
@@ -1413,12 +2005,23 @@ class DeploymentStrategy:
 
         # Detección inicial sobre el centro
         center_detections: list[Detection] = []
-        if detector and detector.is_ready() and screen_center is not None:
-            raw_center_dets = detector.detect(screen_center)
-            center_detections = _filter_hud_dets(raw_center_dets, h, w)
+        use_yolo = bool(SETTINGS.get("attack", {}).get("use_yolo", False))
+        if use_yolo and not getattr(self, "_yolo_circuit_open", False):
+            if detector and detector.is_ready() and screen_center is not None:
+                raw_center_dets = detector.detect(screen_center)
+                self._last_yolo_ok = bool(raw_center_dets)
+                center_detections = _filter_hud_dets(raw_center_dets, h, w)
+            else:
+                self._last_yolo_ok = False
+        else:
+            self._last_yolo_ok = None
 
         # Sondeo de la retícula roja de exclusión usando ÚNICAMENTE detecciones centrales
-        green_hull = self._detect_red_exclusion_boundary(detections=center_detections)
+        survey_mode = SETTINGS.get("attack", {}).get("boundary_detection_mode", "deploy_zone_finder")
+        flash_arg = screen_center if survey_mode in ("canonical_diamond", "deploy_zone_finder", "ai", "ai_deploy_zone") else None
+        green_hull = self._detect_red_exclusion_boundary(detections=center_detections, screen_flash=flash_arg)
+        if screen_center is not None:
+            self._freeze_clean_deploy_mask(screen_center, zone_name="CENTRO")
         center_detections = self.filter_detections_by_target_resource(center_detections)
 
         # Paneos y costura milimétrica si enable_camera_pan está activo
@@ -1591,6 +2194,9 @@ class DeploymentStrategy:
 
         log.info("🎯 Calculando corredores de asalto focalizado para %d brechas abiertas...", len(deployed_jumps))
 
+        clean_mask, _ = self._resolve_deploy_mask_for_screen(None, zone_name="CENTRO")
+        border_offset_px = _get_sneaky_border_offset_px(SETTINGS)
+
         corridors = []
         for idx, (jx, jy) in enumerate(deployed_jumps, 1):
             drop_pt, stroke_pts = compute_corridor_drop_geometry(
@@ -1599,7 +2205,9 @@ class DeploymentStrategy:
                 screen_size=(w, h),
                 detections=detections,
                 green_hull=green_hull,
-                half_width=45.0
+                half_width=45.0,
+                deploy_mask=clean_mask,
+                border_offset_px=border_offset_px,
             )
 
             is_dark = any(
@@ -1843,33 +2451,32 @@ class DeploymentStrategy:
         else:
             c_pt = CANONICAL_CENTER
 
-        dz_active = None
+        offset_px = _get_sneaky_border_offset_px(SETTINGS)
+        legal_margin_px = min(8, max(4, int(round(offset_px * 0.5))))
         mode = SETTINGS.get("attack", {}).get("boundary_detection_mode", "deploy_zone_finder")
-        try:
-            from vision.deploy_zone_detector import get_deploy_zone_detector
-            dz = get_deploy_zone_detector()
-            if dz and dz.is_ready():
-                has_valid = (
-                    dz.has_valid_mask(screen_ctx)
-                    if hasattr(dz, "has_valid_mask")
-                    else (dz.last_mask is not None and (screen_ctx is None or dz.matches_frame(screen_ctx)))
-                )
-                if has_valid:
-                    dz_active = dz
-        except Exception:
-            dz_active = None
+
+        clean_mask, dz_active = self._resolve_deploy_mask_for_screen(
+            screen_ctx, zone_name=zone_name or "CENTRO"
+        )
 
         drop_x = None
         drop_y = None
-        if mode in ("deploy_zone_finder", "ai", "ai_deploy_zone") and dz_active is not None:
+        snapped_from_dz = False
+        if mode in ("deploy_zone_finder", "ai", "ai_deploy_zone") and clean_mask is not None:
             try:
-                dz_x, dz_y = dz_active.find_closest_deployable_point(
-                    int(round(building_center[0])), int(round(building_center[1])),
-                    margin_px=25,
+                snapped = snap_ray_to_deploy_mask_border(
+                    target_pt=building_center,
+                    anchor_pt=c_pt,
+                    deploy_mask=clean_mask,
+                    offset_px=offset_px,
                     safe_bounds=safe_bounds,
+                    hud_mask=hud_mask,
+                    all_detections=all_detections,
+                    zone_name=zone_name or "CENTRO",
                 )
-                if dz_active.is_point_deployable(dz_x, dz_y, safety_margin_px=15):
-                    drop_x, drop_y = dz_x, dz_y
+                if snapped is not None:
+                    drop_x, drop_y = snapped
+                    snapped_from_dz = True
             except Exception as e_dz:
                 log.debug("Fallback de DeployZoneDetector a Rombo Canónico: %s", e_dz)
 
@@ -1887,17 +2494,19 @@ class DeploymentStrategy:
 
         # Verificación cruzada estricta contra zona roja, huellas de edificios y HUD
         needs_push = False
-        push_amount = 22.0
+        push_amount = float(offset_px) if snapped_from_dz else 22.0
+        red_clearance_thresh = -float(legal_margin_px) if snapped_from_dz else -18.0
         if red_contour is not None and len(red_contour) >= 3:
             dist_red = cv2.pointPolygonTest(red_contour, (float(drop_x), float(drop_y)), True)
-            if dist_red > -18.0:
+            if dist_red > red_clearance_thresh:
                 needs_push = True
                 push_amount = max(push_amount, 22.0 + max(0.0, dist_red))
 
+        det_pad = 12 if snapped_from_dz else 15
         if all_detections:
             for det in all_detections:
                 bx1, by1, bx2, by2 = getattr(det, "bbox_xyxy", (0, 0, -1, -1))
-                if (bx1 - 15) <= drop_x <= (bx2 + 15) and (by1 - 15) <= drop_y <= (by2 + 15):
+                if (bx1 - det_pad) <= drop_x <= (bx2 + det_pad) and (by1 - det_pad) <= drop_y <= (by2 + det_pad):
                     needs_push = True
                     push_amount = max(push_amount, float(extra_margin_px))
                     break
@@ -1917,13 +2526,42 @@ class DeploymentStrategy:
                 all_detections=all_detections,
             )
 
-        # Doble verificación final con DeployZoneDetector (IA) cuando su máscara corresponde al frame actual
-        if dz_active is not None:
+        # Doble verificación final contra la máscara limpia congelada/trasladada de DeployZoneDetector
+        if clean_mask is not None and isinstance(clean_mask, np.ndarray):
             try:
-                if not dz_active.is_point_deployable(drop_x, drop_y, safety_margin_px=15):
-                    proj_x, proj_y = dz_active.find_closest_deployable_point(
-                        drop_x, drop_y, margin_px=25, safe_bounds=safe_bounds
+                has_forbidden_pixels = bool(np.any(clean_mask != 0))
+                binary_clean = np.where(clean_mask == 0, 0, 1).astype(np.uint8)
+                px_in_bounds = 0 <= drop_y < binary_clean.shape[0] and 0 <= drop_x < binary_clean.shape[1]
+                is_valid_px = px_in_bounds and (not has_forbidden_pixels or binary_clean[drop_y, drop_x] == 0)
+                if is_valid_px and dz_active is not None:
+                    is_valid_px = bool(
+                        dz_active.is_point_deployable(
+                            drop_x, drop_y, mask=binary_clean, safety_margin_px=legal_margin_px
+                        )
                     )
+                if not is_valid_px:
+                    re_snapped = snap_ray_to_deploy_mask_border(
+                        target_pt=(drop_x, drop_y),
+                        anchor_pt=c_pt,
+                        deploy_mask=clean_mask,
+                        offset_px=offset_px,
+                        safe_bounds=safe_bounds,
+                        hud_mask=hud_mask,
+                        all_detections=all_detections,
+                        zone_name=zone_name or "CENTRO",
+                    )
+                    if re_snapped is not None:
+                        proj_x, proj_y = re_snapped
+                    elif dz_active is not None:
+                        proj_x, proj_y = dz_active.find_closest_deployable_point(
+                            drop_x,
+                            drop_y,
+                            margin_px=max(10, int(round(offset_px))),
+                            mask=binary_clean,
+                            safe_bounds=safe_bounds,
+                        )
+                    else:
+                        proj_x, proj_y = drop_x, drop_y
                     in_red_proj = (
                         red_contour is not None
                         and len(red_contour) >= 3
@@ -2135,6 +2773,8 @@ class DeploymentStrategy:
                         "  🟢 [%s] Lanzando Hechizo de Salto sobre muro hacia %s en (%d, %d)... (Remanente: %d)",
                         zone_name, target_d.cls_name, jx, jy, self._troop_inventory.get("jump", 0) - 1
                     )
+                    if hasattr(self, "_combat_zones"):
+                        self._combat_zones.add((zone_name or "CENTRO").strip().upper())
                     self.device.tap(jx, jy)
                     self._troop_inventory["jump"] -= 1
                     flank_jumps_cast += 1
@@ -2215,27 +2855,26 @@ class DeploymentStrategy:
 
         safe_y_min = int(SETTINGS.get("attack", {}).get("safe_drop_y_min", self._SAFE_Y_MIN))
         safe_y_max = int(SETTINGS.get("attack", {}).get("safe_drop_y_max", self._SAFE_Y_MAX))
+        offset_px = _get_sneaky_border_offset_px(SETTINGS)
+        legal_margin_px = min(8, max(4, int(round(offset_px * 0.5))))
+        zone_key = (zone_name or "CENTRO").strip().upper()
 
-        dz_live = None
-        try:
-            from vision.deploy_zone_detector import get_deploy_zone_detector
-            _dz = get_deploy_zone_detector()
-            if _dz and _dz.is_ready():
-                has_valid = (
-                    _dz.has_valid_mask(screen)
-                    if hasattr(_dz, "has_valid_mask")
-                    else (_dz.last_mask is not None and _dz.matches_frame(screen))
-                )
-                if has_valid:
-                    dz_live = _dz
-        except Exception:
-            dz_live = None
+        # Congelar máscara limpia ANTES de lanzar hechizos/tropas (evita corrupción por brillo de Jump/Haste)
+        self._freeze_clean_deploy_mask(screen, zone_name=zone_key)
+        clean_mask, dz_live = self._resolve_deploy_mask_for_screen(screen, zone_name=zone_key)
+        binary_clean_mask = (
+            np.where(clean_mask == 0, 0, 1).astype(np.uint8)
+            if isinstance(clean_mask, np.ndarray) and clean_mask.ndim == 2
+            else None
+        )
+        has_clean_forbidden = bool(binary_clean_mask is not None and np.any(binary_clean_mask != 0))
+        safe_bounds_eval = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
 
         prev_zone_screen = getattr(self, "_active_zone_screen", None)
         self._active_zone_screen = screen
         try:
             for d in valid_dets:
-                # Obtener el punto de drop sobre el césped verde exterior con clearance amplio y orientación zonal
+                # Obtener el punto de drop sobre el césped verde exterior con snapping al borde exterior y orientación zonal
                 drop_x, drop_y = self._get_drop_point_on_contour(
                     d.center,
                     green_contour,
@@ -2246,18 +2885,56 @@ class DeploymentStrategy:
                 )
 
                 # Verificar si el punto de drop está en zona segura de toque (lejos de HUD y cartas)
-                # Y verificar que no caiga dentro de la zona roja ni del área vetada por DeployZoneDetector
+                # Y verificar que caiga en píxel desplegable de la máscara y fuera de la zona roja
                 inside_red = False
                 if red_contour is not None and len(red_contour) >= 3:
                     dist_red = cv2.pointPolygonTest(red_contour, (float(drop_x), float(drop_y)), True)
                     inside_red = dist_red > 0.0
-                if not inside_red and dz_live is not None:
-                    if not dz_live.is_point_deployable(drop_x, drop_y, safety_margin_px=8):
-                        proj_x, proj_y = dz_live.find_closest_deployable_point(
-                            drop_x, drop_y, margin_px=20, safe_bounds=(self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
+                if not inside_red and (binary_clean_mask is not None or dz_live is not None):
+                    mask_ok = True
+                    if binary_clean_mask is not None and has_clean_forbidden:
+                        if not (0 <= drop_y < binary_clean_mask.shape[0] and 0 <= drop_x < binary_clean_mask.shape[1]):
+                            mask_ok = False
+                        elif binary_clean_mask[drop_y, drop_x] != 0:
+                            mask_ok = False
+                    if mask_ok and dz_live is not None:
+                        mask_ok = bool(
+                            dz_live.is_point_deployable(
+                                drop_x, drop_y, mask=binary_clean_mask, safety_margin_px=legal_margin_px
+                            )
                         )
-                        if dz_live.is_point_deployable(proj_x, proj_y, safety_margin_px=8):
-                            drop_x, drop_y = proj_x, proj_y
+                    if not mask_ok:
+                        zone_anchor = jump_planner.get_zone_anchor_center(zone_key, (w, h), settings_cfg=SETTINGS)
+                        snapped_fix = (
+                            snap_ray_to_deploy_mask_border(
+                                target_pt=d.center,
+                                anchor_pt=zone_anchor,
+                                deploy_mask=clean_mask,
+                                offset_px=offset_px,
+                                safe_bounds=safe_bounds_eval,
+                                hud_mask=hud_mask,
+                                all_detections=valid_dets,
+                                zone_name=zone_key,
+                            )
+                            if clean_mask is not None
+                            else None
+                        )
+                        if snapped_fix is not None:
+                            drop_x, drop_y = snapped_fix
+                        elif dz_live is not None:
+                            proj_x, proj_y = dz_live.find_closest_deployable_point(
+                                drop_x,
+                                drop_y,
+                                margin_px=max(10, int(round(offset_px))),
+                                mask=binary_clean_mask,
+                                safe_bounds=safe_bounds_eval,
+                            )
+                            if dz_live.is_point_deployable(
+                                proj_x, proj_y, mask=binary_clean_mask, safety_margin_px=legal_margin_px
+                            ):
+                                drop_x, drop_y = proj_x, proj_y
+                            else:
+                                inside_red = True
                         else:
                             inside_red = True
 
@@ -2341,21 +3018,77 @@ class DeploymentStrategy:
 
         safe_bounds = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
 
-        def _is_legal_drop(px: int, py: int) -> bool:
+        def _is_legal_drop(
+            px: int,
+            py: int,
+            override_mask: np.ndarray | None = None,
+            override_dz=None,
+        ) -> bool:
             if not (0 <= py < h and 0 <= px < w):
                 return False
             if hud_mask[py, px] > 0:
                 return False
             if red_contour is not None and len(red_contour) >= 3:
-                if cv2.pointPolygonTest(red_contour, (float(px), float(py)), True) > -6.0:
+                if cv2.pointPolygonTest(red_contour, (float(px), float(py)), True) > -min(6.0, float(legal_margin_px)):
                     return False
             for det in valid_dets:
                 bx1, by1, bx2, by2 = getattr(det, "bbox_xyxy", (0, 0, -1, -1))
                 if (bx1 - 8) <= px <= (bx2 + 8) and (by1 - 8) <= py <= (by2 + 8):
                     return False
-            if dz_live is not None and not dz_live.is_point_deployable(px, py, safety_margin_px=8):
+            active_m = override_mask if override_mask is not None else clean_mask
+            active_b = (
+                np.where(active_m == 0, 0, 1).astype(np.uint8)
+                if isinstance(active_m, np.ndarray) and active_m.ndim == 2
+                else None
+            )
+            active_d = override_dz if override_dz is not None else dz_live
+            if active_b is not None and np.any(active_b != 0):
+                if not (0 <= py < active_b.shape[0] and 0 <= px < active_b.shape[1]):
+                    return False
+                if active_b[py, px] != 0:
+                    return False
+            if active_d is not None and not active_d.is_point_deployable(
+                px, py, mask=active_b, safety_margin_px=legal_margin_px
+            ):
                 return False
             return True
+
+        # Alinear puntos de drop de almacenes interiores con entrada de Salto en máscara limpia
+        if (
+            clean_mask is not None
+            and has_clean_forbidden
+            and getattr(self, "_used_jump_points", None)
+            and SETTINGS.get("attack", {}).get("boundary_detection_mode", "deploy_zone_finder")
+            in ("deploy_zone_finder", "ai", "ai_deploy_zone")
+        ):
+            zone_anchor = jump_planner.get_zone_anchor_center(zone_key, (w, h), settings_cfg=SETTINGS)
+            prep_jump_mask = _sanitize_deploy_mask(clean_mask)
+            if prep_jump_mask is not None:
+                for idx_rt, (rt_d, rt_drop) in enumerate(reachable_targets):
+                    if "collector" in rt_d.cls_name:
+                        continue
+                    closest_j = min(
+                        self._used_jump_points,
+                        key=lambda jp: np.hypot(jp[0] - rt_d.center[0], jp[1] - rt_d.center[1]),
+                    )
+                    if np.hypot(closest_j[0] - rt_d.center[0], closest_j[1] - rt_d.center[1]) <= 150.0:
+                        j_drop = snap_ray_to_deploy_mask_border(
+                            target_pt=closest_j,
+                            anchor_pt=zone_anchor,
+                            deploy_mask=clean_mask,
+                            offset_px=offset_px,
+                            safe_bounds=safe_bounds,
+                            hud_mask=hud_mask,
+                            all_detections=valid_dets,
+                            zone_name=zone_key,
+                            prepared_mask=prep_jump_mask,
+                        )
+                        if (
+                            j_drop is not None
+                            and np.hypot(j_drop[0] - closest_j[0], j_drop[1] - closest_j[1]) <= 240.0
+                            and _is_legal_drop(j_drop[0], j_drop[1])
+                        ):
+                            reachable_targets[idx_rt] = (rt_d, j_drop)
 
         # 5.5. Despliegue de Súper Rompemuros para detonar Capa 1 exterior
         t_last_swb = None
@@ -2403,6 +3136,8 @@ class DeploymentStrategy:
                         break
 
             if swb_drop_points and self._ensure_super_wall_breaker_selected():
+                if hasattr(self, "_combat_zones"):
+                    self._combat_zones.add(zone_key)
                 swb_tap_history: list[tuple[int, int]] = []
                 for swb_dx, swb_dy, target_d in swb_drop_points:
                     if self._troop_inventory.get("swb", 0) <= 0:
@@ -2501,6 +3236,8 @@ class DeploymentStrategy:
 
         if self._troop_inventory.get("goblins", 0) > 0:
             self._ensure_goblins_selected()
+        if hasattr(self, "_combat_zones"):
+            self._combat_zones.add(zone_key)
         total_deployed = 0
 
         # Función para determinar si el objetivo tiene camino libre garantizado:
@@ -2633,24 +3370,61 @@ class DeploymentStrategy:
                             hud_mask=hud_mask,
                             all_detections=valid_dets,
                         )
-                        try:
-                            from vision.deploy_zone_detector import get_deploy_zone_detector
-                            _dz_rec = get_deploy_zone_detector()
-                            if _dz_rec and _dz_rec.is_ready():
-                                _dz_rec.predict_mask(post_screen)
-                                if _dz_rec.has_valid_mask(post_screen):
-                                    dz_live = _dz_rec
-                                    if not _dz_rec.is_point_deployable(retry_x, retry_y, safety_margin_px=15):
-                                        retry_x, retry_y = _dz_rec.find_closest_deployable_point(
-                                            retry_x, retry_y, margin_px=25, safe_bounds=safe_bounds
+                        post_mask, post_dz = self._resolve_deploy_mask_for_screen(
+                            post_screen, zone_name=zone_key, dz=dz_live
+                        )
+                        # Si el encuadre cambió tras un paneo/desplazamiento, trasladar punto al frame actual
+                        post_shift = self._compute_exact_camera_shift(screen, post_screen)
+                        if post_shift is not None and post_shift != (0, 0):
+                            retry_x, retry_y = self._translate_point_by_shift(
+                                (retry_x, retry_y), post_shift[0], post_shift[1]
+                            )
+                            retry_x = int(np.clip(retry_x, safe_bounds[0], safe_bounds[2]))
+                            retry_y = int(np.clip(retry_y, safe_bounds[1], safe_bounds[3]))
+
+                        if post_mask is not None and isinstance(post_mask, np.ndarray):
+                            post_binary = np.where(post_mask == 0, 0, 1).astype(np.uint8)
+                            if np.any(post_binary != 0):
+                                is_dep_retry = (
+                                    0 <= retry_y < post_binary.shape[0]
+                                    and 0 <= retry_x < post_binary.shape[1]
+                                    and post_binary[retry_y, retry_x] == 0
+                                    and (
+                                        post_dz is None
+                                        or post_dz.is_point_deployable(
+                                            retry_x, retry_y, mask=post_binary, safety_margin_px=max(8, legal_margin_px)
                                         )
-                        except Exception:
-                            pass
+                                    )
+                                )
+                                if not is_dep_retry:
+                                    zone_anchor_rec = jump_planner.get_zone_anchor_center(zone_key, (w, h), settings_cfg=SETTINGS)
+                                    snapped_rec = snap_ray_to_deploy_mask_border(
+                                        target_pt=(retry_x, retry_y),
+                                        anchor_pt=zone_anchor_rec,
+                                        deploy_mask=post_mask,
+                                        offset_px=offset_px + 10.0,
+                                        safe_bounds=safe_bounds,
+                                        hud_mask=hud_mask,
+                                        all_detections=valid_dets,
+                                        zone_name=zone_key,
+                                    )
+                                    if snapped_rec is not None:
+                                        retry_x, retry_y = snapped_rec
+                                    elif post_dz is not None:
+                                        retry_x, retry_y = post_dz.find_closest_deployable_point(
+                                            retry_x,
+                                            retry_y,
+                                            margin_px=max(16, int(round(offset_px + 8))),
+                                            mask=post_binary,
+                                            safe_bounds=safe_bounds,
+                                        )
 
                         self._goblins_currently_active = False
                         self._ensure_goblins_selected()
                         retry_quota = min(desired_quota, self._troop_inventory.get("goblins", 0))
-                        if retry_quota > 0 and _is_legal_drop(retry_x, retry_y):
+                        if retry_quota > 0 and _is_legal_drop(
+                            retry_x, retry_y, override_mask=post_mask, override_dz=post_dz
+                        ):
                             retry_n = _tap_goblin_burst((retry_x, retry_y), retry_quota)
                             retry_screen = self.device.screenshot()
                             still_bounced = isinstance(retry_screen, np.ndarray) and retry_screen.size > 0 and self.has_red_zone_warning(retry_screen)
@@ -2721,8 +3495,11 @@ class DeploymentStrategy:
         self._used_jump_points.clear()
         self._heroes_deployed_in_battle = False
         self._last_red_zone_bounced = False
-        if not getattr(self, "_in_execute_attack", False) and getattr(self, "_battle_start_ts", None) is None:
-            self._battle_start_ts = time.monotonic()
+        if not getattr(self, "_in_execute_attack", False):
+            self._frozen_deploy_masks = {}
+            self._combat_zones = set()
+            if getattr(self, "_battle_start_ts", None) is None:
+                self._battle_start_ts = time.monotonic()
         self._reset_battle_inventory()
         live_goblin_count = getattr(getattr(self, "_battle_slots", None), "goblin_count", None)
         if isinstance(live_goblin_count, int) and live_goblin_count > 0:
@@ -2945,12 +3722,22 @@ class DeploymentStrategy:
         self._goblins_currently_active = False
         self._pending_extreme_targets = []
         self._last_red_zone_bounced = False
+        self._frozen_deploy_masks = {}
+        self._combat_zones = set()
         self._in_execute_attack = True
         self._battle_start_ts = time.monotonic()
+        self._last_yolo_ok = None
+        self._last_wall_seg_ok = None
         self._reset_battle_inventory()
 
         try:
-            return self._execute_attack_body()
+            res = self._execute_attack_body()
+            try:
+                from vision.wall_compartments import get_last_wall_seg_status
+                self._last_wall_seg_ok = get_last_wall_seg_status()
+            except Exception:
+                pass
+            return res
         finally:
             self._in_execute_attack = False
 

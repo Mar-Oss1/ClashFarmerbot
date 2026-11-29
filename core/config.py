@@ -160,6 +160,34 @@ def validate_settings(settings: dict | None = None) -> list[str]:
         if not os.path.exists(tmpl_path):
             warnings.append(f"Plantilla crítica no encontrada en assets/buttons: '{tmpl}'")
 
+    # 5. Límites de sesión, pausas humanas y circuit breaker (opcionales)
+    sess_limits = settings.get("session_limits", {})
+    if isinstance(sess_limits, dict):
+        for lim_key in ("max_attacks", "max_duration_min", "target_gold", "target_elixir", "target_dark"):
+            val = sess_limits.get(lim_key)
+            if val is not None and float(val) < 0:
+                warnings.append(f"session_limits.{lim_key} no puede ser negativo: {val}")
+
+    h_breaks = settings.get("human_breaks", {})
+    if isinstance(h_breaks, dict):
+        for rng_key in ("interval_min_range", "duration_min_range"):
+            if rng_key in h_breaks:
+                rng = h_breaks.get(rng_key)
+                if (
+                    not isinstance(rng, (list, tuple))
+                    or len(rng) != 2
+                    or float(rng[0]) <= 0
+                    or float(rng[0]) > float(rng[1])
+                ):
+                    warnings.append(f"human_breaks.{rng_key} rango inválido: {rng}")
+
+    cb_cfg = settings.get("circuit_breaker", {})
+    if isinstance(cb_cfg, dict) and "max_consecutive_failures" in cb_cfg:
+        if int(cb_cfg["max_consecutive_failures"]) < 1:
+            warnings.append(
+                f"circuit_breaker.max_consecutive_failures debe ser >= 1: {cb_cfg['max_consecutive_failures']}"
+            )
+
     # Emitir advertencias vía logger si existen
     if warnings:
         try:

@@ -16,6 +16,8 @@ from humanizer.behavior import HumanBehavior
 from core.logger import get_logger
 from core.wall_upgrader import WallUpgrader
 from core.ui_cache import UICache
+from core.telemetry import Telemetry
+from core.circuit_breaker import CircuitBreaker
 import random
 from core import config
 
@@ -34,7 +36,15 @@ class BotState(Enum):
 
 
 class ClashStateMachine:
-    def __init__(self, device: Device, vision: Vision):
+    def __init__(
+        self,
+        device: Device,
+        vision: Vision,
+        telemetry: Telemetry | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+        session_limits: dict | None = None,
+        human_breaks: dict | None = None,
+    ):
         self.device = device
         self.vision = vision
         self.ledger = Ledger()
@@ -47,7 +57,32 @@ class ClashStateMachine:
         self.active_army_type = "sneaky_farming"
         self.wall_upgrader = WallUpgrader(device, vision)
         self.ui_cache = UICache()
+        self.telemetry = telemetry if telemetry is not None else Telemetry()
+        self.circuit_breaker = circuit_breaker if circuit_breaker is not None else CircuitBreaker()
+        self._session_limits_override = session_limits
+        self._human_breaks_override = human_breaks
+
         self._stop_requested = False
+        self.last_stop_reason: str | None = None
+        self._session_id: int | None = None
+
+        # Estado de telemetría del ataque en curso
+        self._attack_in_progress: bool = False
+        self._attack_start_mono: float | None = None
+        self._attack_strategy: str = self.active_army_type
+        self._attack_next_count: int = 0
+        self._attack_destruction_pct: float | None = None
+        self._attack_end_reason: str = "completed"
+
+        # Pausas humanas entre ataques (solo en MAIN_VILLAGE)
+        self.breaks_taken: int = 0
+        self._next_break_ts: float = 0.0
+        self._schedule_next_break()
+
+        # Fallbacks / pausa segura de Circuit Breaker
+        self._yolo_fallback_active: bool = False
+        self._wall_seg_fallback_active: bool = False
+        self._safe_pause_active: bool = False
 
         self.state = BotState.ENSURE_GAME_READY
 
@@ -122,11 +157,13 @@ class ClashStateMachine:
             # Salir al instante si al cerrar el cofre ya volvimos directo a la aldea
             if self.proc_mgr.is_village_ready(s):
                 log.info("🏰 Aldea detectada visible y lista tras reclamar cofre. Retorno confirmado al instante.")
+                self.circuit_breaker.record_success("return_home")
                 return True
 
             match_ret = self.vision.find_any(s, self.tpl_return_homes, threshold=0.72, zona="MITAD_INFERIOR")
             if match_ret:
                 log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea...", match_ret[1], match_ret[2])
+                self.circuit_breaker.record_success("return_home")
                 self.device.tap(match_ret[1], match_ret[2], humanize=False)
                 time.sleep(2.5)
                 return True
@@ -135,12 +172,18 @@ class ClashStateMachine:
         s_final = self.device.screenshot()
         if self.proc_mgr.is_village_ready(s_final):
             log.info("🏰 Aldea lista tras timeout. Retorno confirmado sin usar UI Cache.")
+            self.circuit_breaker.record_success("return_home")
             return True
 
+        tripped = self.circuit_breaker.record_failure(
+            "return_home", screen=s_final, reason="Return Home template missing (fallback UI Cache)"
+        )
         cached_ret = self.ui_cache.get_pos("return_home_btn", self.device.width, self.device.height)
         log.info("🎯 Pulsando Return Home usando UI Cache en %s...", cached_ret)
         self.device.tap(cached_ret[0], cached_ret[1], humanize=False)
         time.sleep(2.5)
+        if tripped:
+            self._activate_safe_pause("circuit_breaker_return_home")
         return True
 
     def finish_battle_sequence(self, allow_surrender: bool = False):
@@ -169,6 +212,7 @@ class ClashStateMachine:
         match_ret = self.vision.find_any(screen, self.tpl_return_homes, threshold=0.72, zona="MITAD_INFERIOR")
         if match_ret:
             log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea al instante...", match_ret[1], match_ret[2])
+            self.circuit_breaker.record_success("return_home")
             self.device.tap(match_ret[1], match_ret[2], humanize=False)
             time.sleep(2.5)
             return
@@ -190,6 +234,7 @@ class ClashStateMachine:
                 match_ret = self.vision.find_any(s_nat, self.tpl_return_homes, threshold=0.72, zona="MITAD_INFERIOR")
                 if match_ret:
                     log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea...", match_ret[1], match_ret[2])
+                    self.circuit_breaker.record_success("return_home")
                     HumanBehavior.reaction_delay()
                     self.device.tap(match_ret[1], match_ret[2])
                     time.sleep(3.5)
@@ -197,8 +242,14 @@ class ClashStateMachine:
                 time.sleep(0.30)
 
             log.warning("⚠️ Return Home / Claim Reward no apareció tras espera; intentando tecla BACK suave...")
+            s_nat_fail = self.device.screenshot()
+            tripped = self.circuit_breaker.record_failure(
+                "return_home", screen=s_nat_fail, reason="Return Home / Claim Reward natural timeout"
+            )
             self.device.d.press("back")
             time.sleep(2.0)
+            if tripped:
+                self._activate_safe_pause("circuit_breaker_return_home")
             return
 
         # ⚡ MODO RENDICIÓN ULTRARRÁPIDA (allow_surrender=True)
@@ -264,6 +315,7 @@ class ClashStateMachine:
             )
             if match_ret:
                 log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea al instante...", match_ret[1], match_ret[2])
+                self.circuit_breaker.record_success("return_home")
                 save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_ret, sync=True)
                 self.device.tap(match_ret[1], match_ret[2], humanize=False)
                 time.sleep(2.5)
@@ -277,46 +329,253 @@ class ClashStateMachine:
 
         log.warning("⚠️ No se encontró botón Return Home tras rendición por template. Guardando captura de evento y usando UI Cache...")
         s_final = self.device.screenshot()
+        tripped = self.circuit_breaker.record_failure(
+            "return_home", screen=s_final, reason="Return Home template missing post-surrender"
+        )
         save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_final, sync=True)
         cached_ret = self.ui_cache.get_pos("return_home_btn", self.device.width, self.device.height)
         log.info("🎯 Pulsando Return Home usando UI Cache en %s...", cached_ret)
         self.device.tap(cached_ret[0], cached_ret[1], humanize=False)
         time.sleep(2.5)
+        if tripped:
+            self._activate_safe_pause("circuit_breaker_return_home")
 
     def clean_surrender(self):
         """Secuencia controlada de rendicion sin matar la app."""
         self.finish_battle_sequence(allow_surrender=True)
 
+    def _get_session_limits_cfg(self) -> dict:
+        if isinstance(self._session_limits_override, dict):
+            return self._session_limits_override
+        return SETTINGS.get("session_limits", {}) if isinstance(SETTINGS, dict) else {}
+
+    def _get_human_breaks_cfg(self) -> dict:
+        if isinstance(self._human_breaks_override, dict):
+            return self._human_breaks_override
+        return SETTINGS.get("human_breaks", {}) if isinstance(SETTINGS, dict) else {}
+
+    def check_session_limits(
+        self, max_attacks_override: int | None = None, now: float | None = None
+    ) -> str | None:
+        """
+        Evalúa límites de sesión ("Modo Misión").
+        Cualquier límite en 0 o None se considera desactivado.
+        Retorna `stop_reason` si algún límite se cumplió, o None en caso contrario.
+        """
+        limits = self._get_session_limits_cfg()
+
+        raw_max_atk = (
+            max_attacks_override
+            if max_attacks_override is not None
+            else limits.get("max_attacks")
+        )
+        if raw_max_atk is not None and int(raw_max_atk) > 0:
+            max_atk = int(raw_max_atk)
+            if self.ledger.attacks_completed >= max_atk:
+                return f"max_attacks_reached ({self.ledger.attacks_completed}/{max_atk})"
+
+        raw_max_dur = limits.get("max_duration_min")
+        if raw_max_dur is not None and float(raw_max_dur) > 0:
+            cur_time = float(now if now is not None else time.time())
+            elapsed_min = max(0.0, (cur_time - self.ledger.start_time) / 60.0)
+            if elapsed_min >= float(raw_max_dur):
+                return f"max_duration_reached ({elapsed_min:.1f}/{float(raw_max_dur):.1f} min)"
+
+        profit = self.ledger.total_profit
+        targets = (
+            ("target_gold", "gold", "target_gold_reached"),
+            ("target_elixir", "elixir", "target_elixir_reached"),
+            ("target_dark", "dark_elixir", "target_dark_reached"),
+        )
+        for cfg_key, profit_key, reason_prefix in targets:
+            raw_target = limits.get(cfg_key)
+            if raw_target is not None and int(raw_target) > 0:
+                cur_val = int(profit.get(profit_key, 0))
+                if cur_val >= int(raw_target):
+                    return f"{reason_prefix} ({cur_val}/{int(raw_target)})"
+
+        return None
+
+    def _schedule_next_break(self, now: float | None = None) -> float:
+        cfg = self._get_human_breaks_cfg()
+        rng = cfg.get("interval_min_range", [35, 50])
+        lo_min = float(rng[0]) if isinstance(rng, (list, tuple)) and len(rng) >= 1 else 35.0
+        hi_min = float(rng[1]) if isinstance(rng, (list, tuple)) and len(rng) >= 2 else lo_min
+        if hi_min < lo_min:
+            hi_min = lo_min
+        interval_sec = random.uniform(max(0.0, lo_min) * 60.0, max(0.0, hi_min) * 60.0)
+        base = float(now if now is not None else time.monotonic())
+        self._next_break_ts = base + interval_sec
+        return self._next_break_ts
+
+    def maybe_take_human_break(self, now: float | None = None) -> bool:
+        """
+        Ejecuta una pausa humana únicamente en aldea principal (MAIN_VILLAGE) entre ataques.
+        Nunca se dispara durante matchmaking ni combate.
+        """
+        cfg = self._get_human_breaks_cfg()
+        if not cfg.get("enabled", False):
+            return False
+        if self.state != BotState.MAIN_VILLAGE:
+            return False
+
+        cur_now = float(now if now is not None else time.monotonic())
+        if cur_now < self._next_break_ts:
+            return False
+
+        rng = cfg.get("duration_min_range", [3, 8])
+        lo_min = float(rng[0]) if isinstance(rng, (list, tuple)) and len(rng) >= 1 else 3.0
+        hi_min = float(rng[1]) if isinstance(rng, (list, tuple)) and len(rng) >= 2 else lo_min
+        if hi_min < lo_min:
+            hi_min = lo_min
+        dur_sec = random.uniform(max(0.0, lo_min) * 60.0, max(0.0, hi_min) * 60.0)
+
+        log.info("☕ Pausa humana programada (%.1f min) en aldea principal...", dur_sec / 60.0)
+        slept = 0.0
+        while slept < dur_sec and not self._stop_requested:
+            step = min(1.0, dur_sec - slept)
+            time.sleep(step)
+            slept += step
+
+        self.breaks_taken += 1
+        self._schedule_next_break(now=cur_now + slept)
+        return True
+
+    def _activate_safe_pause(self, reason: str, sleep_sec: float | None = None) -> None:
+        """Activa pausa segura y solicita detención ordenada para evitar ciclos infinitos."""
+        self._safe_pause_active = True
+        self.last_stop_reason = reason
+        self._stop_requested = True
+        pause = float(sleep_sec if sleep_sec is not None else self.circuit_breaker.safe_pause_sec)
+        log.error("🛑 [CIRCUIT BREAKER] Activando pausa segura (%s, espera %.1fs)...", reason, pause)
+        if pause > 0:
+            time.sleep(pause)
+
+    def report_detector_status(
+        self, name: str, ok: bool, screen=None, reason: str = ""
+    ) -> bool:
+        """Registra resultado de un detector (yolo, wall_seg) y activa fallback si abre circuito."""
+        if ok:
+            self.circuit_breaker.record_success(name)
+            return False
+
+        tripped = self.circuit_breaker.record_failure(name, screen=screen, reason=reason)
+        if tripped:
+            if name == "yolo":
+                self._yolo_fallback_active = True
+                if hasattr(self, "deployer"):
+                    self.deployer._yolo_circuit_open = True
+                if hasattr(self, "edrag_deployer"):
+                    self.edrag_deployer._yolo_circuit_open = True
+                log.warning("🛡️ [CIRCUIT BREAKER] Fallback YOLO activado (HSV / borde ciego).")
+            elif name == "wall_seg":
+                self._wall_seg_fallback_active = True
+                try:
+                    from vision.wall_compartments import set_wall_seg_circuit_open
+                    set_wall_seg_circuit_open(True)
+                except Exception:
+                    pass
+                log.warning("🛡️ [CIRCUIT BREAKER] Fallback wall_seg activado (raycast).")
+            else:
+                self._activate_safe_pause(f"circuit_breaker_{name}")
+        return tripped
+
+    def _record_attack_telemetry(
+        self,
+        loot_gain: dict[str, int] | None = None,
+        end_reason: str | None = None,
+    ) -> None:
+        """Registra el ataque en SQLite sin bloquear ni interrumpir la máquina de estados."""
+        try:
+            gain = loot_gain or {}
+            duration_s = (
+                max(0.0, time.monotonic() - self._attack_start_mono)
+                if self._attack_start_mono is not None
+                else 0.0
+            )
+            self.telemetry.record_attack(
+                strategy=self._attack_strategy or self.active_army_type,
+                loot_gold=int(gain.get("gold", 0) or 0),
+                loot_elixir=int(gain.get("elixir", 0) or 0),
+                loot_dark=int(gain.get("dark_elixir", 0) or 0),
+                duration_s=duration_s,
+                destruction_pct=self._attack_destruction_pct,
+                next_count=self._attack_next_count,
+                end_reason=end_reason or self._attack_end_reason or "completed",
+                session_id=self._session_id,
+            )
+        except Exception as exc:
+            log.warning("⚠️ Error inesperado registrando telemetría de ataque: %s", exc)
+        finally:
+            self._attack_in_progress = False
+            self._attack_start_mono = None
+            self._attack_next_count = 0
+            self._attack_destruction_pct = None
+            self._attack_end_reason = "completed"
+
     def run_forever(self, max_attacks: int | None = None):
         log.info("Iniciando bucle de control CLASH_FARMER_BOT_V2 (máx ataques: %s)...", max_attacks or "infinito")
         self._stop_requested = False
-        while True:
-            if self._stop_requested:
-                log.info("🛑 Detención solicitada (_stop_requested=True). Saliendo del bucle.")
-                break
-            if max_attacks is not None and self.ledger.attacks_completed >= max_attacks:
-                log.info("🎯 Se completaron los %d ataques solicitados. Deteniendo bot de forma limpia.", max_attacks)
-                self.ledger.print_summary()
-                break
-            try:
-                # No procesar popups genericos si estamos en pleno ataque
-                if self.state not in (BotState.ATTACKING, BotState.WAITING_BATTLE_END):
-                    if self.proc_mgr.handle_popup():
-                        continue
-                self._tick()
+        self.last_stop_reason = None
+        self._safe_pause_active = False
+        self._schedule_next_break()
+        self._session_id = self.telemetry.start_session(start_ts=self.ledger.start_time)
+
+        try:
+            while True:
                 if self._stop_requested:
-                    log.info("🛑 Detención solicitada (_stop_requested=True). Saliendo del bucle.")
+                    if not self.last_stop_reason:
+                        self.last_stop_reason = "stop_requested"
+                    log.info("🛑 Detención solicitada (%s). Saliendo del bucle.", self.last_stop_reason)
                     break
-            except KeyboardInterrupt:
-                log.info("Detencion manual solicitada.")
-                self.ledger.print_summary()
-                break
-            except Exception as e:
-                log.error("Excepcion en estado %s: %s", self.state.name, e)
-                # Si falla durante batalla, terminar ordenadamente antes de reiniciar
-                if self.state in (BotState.ATTACKING, BotState.WAITING_BATTLE_END):
-                    self.clean_surrender()
-                self.state = BotState.ERROR_RECOVERY
+
+                # Solo detener por límites de sesión fuera de combate/recolección activa
+                if self.state not in (
+                    BotState.ATTACKING,
+                    BotState.WAITING_BATTLE_END,
+                    BotState.COLLECTING_LOOT,
+                ):
+                    limit_reason = self.check_session_limits(max_attacks_override=max_attacks)
+                    if limit_reason:
+                        self.last_stop_reason = limit_reason
+                        log.info("🎯 Límite de sesión alcanzado: %s. Deteniendo bot de forma limpia.", limit_reason)
+                        self.ledger.print_summary()
+                        break
+
+                try:
+                    # No procesar popups genericos si estamos en pleno ataque
+                    if self.state not in (BotState.ATTACKING, BotState.WAITING_BATTLE_END):
+                        if self.proc_mgr.handle_popup():
+                            continue
+                    self._tick()
+                    if self._stop_requested:
+                        if not self.last_stop_reason:
+                            self.last_stop_reason = "stop_requested"
+                        log.info("🛑 Detención solicitada (%s). Saliendo del bucle.", self.last_stop_reason)
+                        break
+                except KeyboardInterrupt:
+                    self.last_stop_reason = "manual_interrupt"
+                    log.info("Detencion manual solicitada.")
+                    self.ledger.print_summary()
+                    break
+                except Exception as e:
+                    log.error("Excepcion en estado %s: %s", self.state.name, e)
+                    # Si falla durante batalla, terminar ordenadamente antes de reiniciar
+                    if self.state in (BotState.ATTACKING, BotState.WAITING_BATTLE_END):
+                        self.clean_surrender()
+                        if self._attack_in_progress:
+                            self._record_attack_telemetry(end_reason=f"aborted:{type(e).__name__}")
+                    self.state = BotState.ERROR_RECOVERY
+        finally:
+            self.telemetry.end_session(
+                session_id=self._session_id,
+                stop_reason=self.last_stop_reason or "stopped",
+                total_attacks=self.ledger.attacks_completed,
+                total_gold=self.ledger.total_profit.get("gold", 0),
+                total_elixir=self.ledger.total_profit.get("elixir", 0),
+                total_dark=self.ledger.total_profit.get("dark_elixir", 0),
+                start_ts=self.ledger.start_time,
+            )
 
     def _tick(self):
         if self.state == BotState.ENSURE_GAME_READY:
@@ -326,6 +585,10 @@ class ClashStateMachine:
                 self.state = BotState.ERROR_RECOVERY
 
         elif self.state == BotState.MAIN_VILLAGE:
+            # Pausa humana programada (solo en aldea principal entre ataques)
+            if self.maybe_take_human_break() and self._stop_requested:
+                return
+
             # Lectura de tooltips única al inicio de sesión / arranque (en caché para evitar latencias en ataques)
             if not self.ledger.tooltip_cached:
                 self.ensure_tooltip_cached()
@@ -354,12 +617,14 @@ class ClashStateMachine:
                 return
 
             attack_pos = None
+            matched_attack_tpl = False
             for tpl in self.tpl_attack_btns:
                 attack_pos = self.vision.find_template_cached(
                     screen, tpl, cache_name="attack_btn", ui_cache=self.ui_cache,
                     threshold=0.74, zona="ESQUINA_INF_IZQ"
                 )
                 if attack_pos:
+                    matched_attack_tpl = True
                     break
             if not attack_pos and self.ui_cache.enabled:
                 attack_pos = self.ui_cache.get_pos("attack_btn", self.device.width, self.device.height)
@@ -372,6 +637,8 @@ class ClashStateMachine:
                     cache_name="find_match_btn", ui_cache=self.ui_cache
                 )
                 if find_pos:
+                    self.circuit_breaker.record_success("attack")
+                    self._attack_next_count = 0
                     HumanBehavior.reaction_delay()
                     self.device.tap(*find_pos)
                     time.sleep(0.8)
@@ -402,8 +669,23 @@ class ClashStateMachine:
                         self.device.tap(*cached_conf)
 
                     self.state = BotState.SEARCHING_MATCH
+                else:
+                    log.warning("⚠️ No se detectó Find Match tras pulsar Attack (matched_tpl=%s).", matched_attack_tpl)
+                    tripped = self.circuit_breaker.record_failure(
+                        "attack", screen=screen, reason="Attack/FindMatch template missing"
+                    )
+                    if tripped:
+                        self._activate_safe_pause("circuit_breaker_attack")
+                        return
+                    self.state = BotState.ENSURE_GAME_READY
             else:
                 log.warning("⚠️ Botón Attack no detectado en la aldea (umbral 0.74). Revalidando estado del juego...")
+                tripped = self.circuit_breaker.record_failure(
+                    "attack", screen=screen, reason="Attack template not found"
+                )
+                if tripped:
+                    self._activate_safe_pause("circuit_breaker_attack")
+                    return
                 self.state = BotState.ENSURE_GAME_READY
 
 
@@ -414,6 +696,7 @@ class ClashStateMachine:
                 cache_name="next_btn", ui_cache=self.ui_cache
             )
             if next_pos:
+                self.circuit_breaker.record_success("next")
                 # Espera configurable para que disipen nubes y termine el conteo
                 wait_post_next = random.uniform(
                     config.LOOT_WAIT_AFTER_NEXT_MIN,
@@ -424,6 +707,13 @@ class ClashStateMachine:
                 self.state = BotState.EVALUATING_LOOT
             else:
                 log.warning("Timeout esperando boton Next.")
+                screen_fail = self.device.screenshot()
+                tripped = self.circuit_breaker.record_failure(
+                    "next", screen=screen_fail, reason="Next template timeout"
+                )
+                if tripped:
+                    self._activate_safe_pause("circuit_breaker_next")
+                    return
                 self.state = BotState.ERROR_RECOVERY
         elif self.state == BotState.EVALUATING_LOOT:
             # Lectura estable con banco de escalas
@@ -441,11 +731,18 @@ class ClashStateMachine:
             if loot is not None and meets:
                 if getattr(config, "SEARCH_ONLY", False):
                     log.info("🔎 [SEARCH_ONLY] Aldea apta encontrada — deteniendo ataque por modo solo búsqueda.")
+                    self.last_stop_reason = "search_only"
                     self._stop_requested = True
                     return
+                self._attack_in_progress = True
+                self._attack_start_mono = time.monotonic()
+                self._attack_strategy = self.active_army_type
+                self._attack_destruction_pct = None
+                self._attack_end_reason = "completed"
                 self.state = BotState.ATTACKING
             else:
                 self.ledger.villages_skipped += 1
+                self._attack_next_count += 1
                 # Toque de latencia cero usando la posición en UI Cache
                 next_pos = self.ui_cache.get_pos("next_btn", self.device.width, self.device.height, jitter=5)
                 HumanBehavior.reaction_delay()
@@ -454,14 +751,31 @@ class ClashStateMachine:
                 self.state = BotState.SEARCHING_MATCH
 
         elif self.state == BotState.ATTACKING:
+            active_deployer = (
+                self.edrag_deployer if self.active_army_type == "edrag_rush" else self.deployer
+            )
+            if self._yolo_fallback_active:
+                active_deployer._yolo_circuit_open = True
             if self.active_army_type == "edrag_rush":
                 success = self.edrag_deployer.execute_attack()
             else:
                 success = self.deployer.execute_attack()
 
+            # Monitoreo de salud de detectores (yolo / wall_seg) para Circuit Breaker
+            yolo_ok = getattr(active_deployer, "_last_yolo_ok", None)
+            if isinstance(yolo_ok, bool):
+                fail_scr = None if yolo_ok else self.device.screenshot()
+                self.report_detector_status("yolo", ok=yolo_ok, screen=fail_scr, reason="YOLO detector failed")
+
+            wall_seg_ok = getattr(active_deployer, "_last_wall_seg_ok", None)
+            if isinstance(wall_seg_ok, bool):
+                fail_scr = None if wall_seg_ok else self.device.screenshot()
+                self.report_detector_status("wall_seg", ok=wall_seg_ok, screen=fail_scr, reason="WallSeg detector failed")
+
             if success:
                 self.state = BotState.WAITING_BATTLE_END
             else:
+                self._attack_end_reason = "aborted_deploy_failed"
                 self.clean_surrender()
                 self.state = BotState.COLLECTING_LOOT
 
@@ -480,9 +794,12 @@ class ClashStateMachine:
                 # Si la estrategia ya activó salida anticipada (meta cumplida / fin / estancamiento durante oleadas)
                 if getattr(self.edrag_deployer, "_early_exit_triggered", False):
                     allow_early = bool(getattr(self.edrag_deployer, "_allow_early_surrender", True))
+                    early_reason = getattr(self.edrag_deployer, "_early_exit_reason", "early_exit")
+                    self._attack_end_reason = str(early_reason or "early_exit")
+                    self._attack_destruction_pct = getattr(self.edrag_deployer, "_last_damage_pct", None)
                     log.info(
                         "⚡ Salida ágil heredada de EDragStrategy (%s). Cerrando batalla de inmediato...",
-                        getattr(self.edrag_deployer, "_early_exit_reason", "early_exit"),
+                        early_reason,
                     )
                     s_end = self.device.screenshot()
                     if s_end is not None:
@@ -504,6 +821,7 @@ class ClashStateMachine:
                 inc_ts = getattr(self.edrag_deployer, "_last_damage_increase_ts", None)
                 last_damage_increase_time = float(inc_ts) if isinstance(inc_ts, (int, float)) else t0
                 early_exit_triggered = False
+                edrag_end_reason = "timeout"
 
                 while time.monotonic() - t0 < max_sec:
                     screen = self.device.screenshot()
@@ -518,6 +836,7 @@ class ClashStateMachine:
                     # Si la batalla termina sola (100% destrucción, fin de tropas o tiempo agotado)
                     if self.vision.find_any(screen, self.tpl_return_homes + self.tpl_claim_rewards, threshold=0.72, zona="MITAD_INFERIOR"):
                         log.info("🏆 Batalla terminada naturalmente (Return Home / Claim Reward detectado tras %.1fs).", elapsed)
+                        edrag_end_reason = "natural_end"
                         break
 
                     # Watchdog de daño:
@@ -536,6 +855,7 @@ class ClashStateMachine:
                                     pct, target_destruction_pct, elapsed
                                 )
                                 early_exit_triggered = True
+                                edrag_end_reason = "target_destruction"
                                 break
 
                     # 🎯 CONDICIÓN 2: Estancamiento de daño por >= stagnation_timeout segundos
@@ -549,6 +869,7 @@ class ClashStateMachine:
                                 stagnation_timeout
                             )
                             early_exit_triggered = True
+                            edrag_end_reason = "stagnation"
                             break
 
                     time.sleep(0.9)
@@ -556,6 +877,14 @@ class ClashStateMachine:
                 s_end = self.device.screenshot()
                 if s_end is not None:
                     save_debug_image_async(os.path.join(runs_dir, f"battle_end_edrag_atk{cur_atk}.png"), s_end)
+                    if last_damage is None:
+                        try:
+                            last_damage = self.damage_reader.read_destruction_percentage(s_end)
+                        except Exception:
+                            pass
+
+                self._attack_destruction_pct = last_damage
+                self._attack_end_reason = edrag_end_reason
 
                 # Rendición controlada ultrarrápida o retorno inmediato
                 self.finish_battle_sequence(allow_surrender=early_exit_triggered)
@@ -613,6 +942,17 @@ class ClashStateMachine:
                 if s_end is not None:
                     cur_atk = self.ledger.attacks_completed + 1
                     save_debug_image_async(self._resolve_project_path(f"logs/runs/battle_end_atk{cur_atk}.png"), s_end)
+                    try:
+                        self._attack_destruction_pct = self.damage_reader.read_destruction_percentage(s_end)
+                    except Exception:
+                        pass
+
+                if natural_end:
+                    self._attack_end_reason = "natural_end"
+                elif early_exit:
+                    self._attack_end_reason = "early_loot_exit"
+                else:
+                    self._attack_end_reason = "completed"
 
                 # Ejecutar secuencia de cierre ultrarrápida si se vació el botín o allow_surrender está activo
                 allow_surrender_cfg = SETTINGS.get("attack", {}).get("allow_surrender", True)
@@ -633,7 +973,8 @@ class ClashStateMachine:
             # Tomar captura de la aldea principal y leer los recursos propios
             screen = self.device.screenshot()
             post_rss = self.reader.read_own_resources(screen)
-            self.ledger.record_post_attack(post_rss)
+            gain = self.ledger.record_post_attack(post_rss)
+            self._record_attack_telemetry(loot_gain=gain)
             self.state = BotState.MAIN_VILLAGE
 
         elif self.state == BotState.ERROR_RECOVERY:

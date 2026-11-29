@@ -766,6 +766,21 @@ def sample_jump_candidates(
     return ordered_candidates
 
 
+_LAST_WALL_SEG_OK: bool | None = None
+_WALL_SEG_CIRCUIT_OPEN: bool = False
+
+
+def get_last_wall_seg_status() -> bool | None:
+    """Retorna el estado del último intento de WallSegDetector (True/False/None)."""
+    return _LAST_WALL_SEG_OK
+
+
+def set_wall_seg_circuit_open(is_open: bool) -> None:
+    """Activa o desactiva el modo fallback raycast cuando el circuit breaker de wall_seg está abierto."""
+    global _WALL_SEG_CIRCUIT_OPEN
+    _WALL_SEG_CIRCUIT_OPEN = bool(is_open)
+
+
 def optimize_jumps(
     img_shape: tuple[int, int],
     wall_segments: list[tuple[int, int, int, int]] | None = None,
@@ -914,17 +929,24 @@ def optimize_jumps(
         scale = 2
 
     # 1. Obtener o construir la máscara de muros sin escalar (resolución nativa)
+    global _LAST_WALL_SEG_OK
     unscaled_wall_mask: np.ndarray | None = None
     if wall_mask is not None:
         unscaled_wall_mask = wall_mask.copy()
+    elif wall_detection_mode == "unet" and _WALL_SEG_CIRCUIT_OPEN:
+        _LAST_WALL_SEG_OK = None
+        log.info("🛡️ Circuit Breaker wall_seg activo: usando raycast fallback directo.")
+        wall_detection_mode = "raycast"
     elif wall_detection_mode == "unet" and base_img is not None:
         try:
             seg_det = get_wall_seg_detector()
             unscaled_wall_mask = seg_det.predict(base_img)
             hud_native = get_battle_hud_mask(h, w, include_drop_safe_strip=False)
             unscaled_wall_mask[hud_native > 0] = 0
+            _LAST_WALL_SEG_OK = True
             log.info("🧱 Muros detectados vía WallSegDetector (U-Net): %d px", int(np.count_nonzero(unscaled_wall_mask)))
         except (FileNotFoundError, Exception) as e:
+            _LAST_WALL_SEG_OK = False
             log.warning("⚠️ Fallback automático: WallSegDetector U-Net no disponible (%s). Usando raycast.", e)
             wall_detection_mode = "raycast"
 
