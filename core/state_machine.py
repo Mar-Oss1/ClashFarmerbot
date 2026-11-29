@@ -1,3 +1,4 @@
+import os
 import time
 from enum import Enum, auto
 
@@ -50,38 +51,47 @@ class ClashStateMachine:
 
         self.state = BotState.ENSURE_GAME_READY
 
-        # Templates
-        self.tpl_attack_btns = [
+        # Templates (resueltos uniformemente respecto a PROJECT_ROOT)
+        self.tpl_attack_btns = self._filter_existing_templates([
             "assets/buttons/attack_btn.png",
             "assets/buttons/attack_btn_event.png",
             "assets/buttons/battle_text.png",
-        ]
-        self.tpl_find_match = "assets/buttons/find_match_btn.png"
-        self.tpl_attack_confirms = [
+        ])
+        self.tpl_find_match = self._resolve_project_path("assets/buttons/find_match_btn.png")
+        self.tpl_attack_confirms = self._filter_existing_templates([
             "assets/buttons/attack_btn_confirm.png",
-            "assets/buttons/confirm_attack_btn.png"
-        ]
-        self.tpl_next = "assets/buttons/next_btn.png"
-        self.tpl_end_battle = "assets/buttons/end_battle.png"
-        self.tpl_surrender_battle = "assets/buttons/surrender_battle.png"
-        self.tpl_confirm_end = "assets/buttons/confirm_end.png"
-        self.tpl_okay_surrender = "assets/buttons/okay_btn.png"
-        self.tpl_return_home = "assets/buttons/return_home.png"
-        import os
+            "assets/buttons/confirm_attack_btn.png",
+        ])
+        self.tpl_next = self._resolve_project_path("assets/buttons/next_btn.png")
+        self.tpl_end_battle = self._resolve_project_path("assets/buttons/end_battle.png")
+        self.tpl_surrender_battle = self._resolve_project_path("assets/buttons/surrender_battle.png")
+        self.tpl_confirm_end = self._resolve_project_path("assets/buttons/confirm_end.png")
+        self.tpl_okay_surrender = self._resolve_project_path("assets/buttons/okay_btn.png")
+        self.tpl_return_home = self._resolve_project_path("assets/buttons/return_home.png")
         raw_return_homes = [
             "assets/buttons/return_home.png",
             "assets/buttons/return_home_event.png",
         ]
-        self.tpl_return_homes = [
-            p for p in raw_return_homes
-            if os.path.exists(os.path.join(config.PROJECT_ROOT, p)) or os.path.exists(p)
-        ]
-        if not self.tpl_return_homes:
-            self.tpl_return_homes = [self.tpl_return_home]
-        self.tpl_claim_rewards = [
+        self.tpl_return_homes = self._filter_existing_templates(raw_return_homes)
+        self.tpl_claim_rewards = self._filter_existing_templates([
             "assets/buttons/claim_reward_btn.png",
             "assets/buttons/claim_reward_text.png",
-        ]
+        ])
+
+    @staticmethod
+    def _resolve_project_path(path: str) -> str:
+        """Resuelve una ruta relativa contra `config.PROJECT_ROOT` evitando depender del cwd."""
+        if os.path.isabs(path):
+            return os.path.normpath(path)
+        return os.path.normpath(os.path.join(config.PROJECT_ROOT, path))
+
+    def _filter_existing_templates(self, raw_paths: list[str]) -> list[str]:
+        """Resuelve rutas contra `PROJECT_ROOT` y conserva las existentes (con fallback a la primera)."""
+        resolved = [self._resolve_project_path(p) for p in raw_paths]
+        existing = [p for p in resolved if os.path.exists(p)]
+        if existing:
+            return existing
+        return resolved[:1] if resolved else []
 
     def ensure_tooltip_cached(self):
         """
@@ -241,7 +251,7 @@ class ClashStateMachine:
             )
             if match_reward:
                 log.info("🎁 Botón de evento 'Claim Reward' detectado en (%d, %d). Reclamando cofre...", match_reward[1], match_reward[2])
-                save_debug_image_async("logs/runs/return_home_screen_event.png", s_ret, sync=True)
+                save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_ret, sync=True)
                 self.device.tap(match_reward[1], match_reward[2], humanize=False)
                 time.sleep(2.0)
                 self.proc_mgr.handle_chest_reward_sequence(wait_for_chest=True)
@@ -254,20 +264,20 @@ class ClashStateMachine:
             )
             if match_ret:
                 log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea al instante...", match_ret[1], match_ret[2])
-                save_debug_image_async("logs/runs/return_home_screen_event.png", s_ret, sync=True)
+                save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_ret, sync=True)
                 self.device.tap(match_ret[1], match_ret[2], humanize=False)
                 time.sleep(2.5)
                 return
 
             if (time.monotonic() - t_ret >= 3.0) and not saved_return_event and s_ret is not None:
-                save_debug_image_async("logs/runs/return_home_screen_event.png", s_ret, sync=True)
+                save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_ret, sync=True)
                 saved_return_event = True
 
             time.sleep(0.25)
 
         log.warning("⚠️ No se encontró botón Return Home tras rendición por template. Guardando captura de evento y usando UI Cache...")
         s_final = self.device.screenshot()
-        save_debug_image_async("logs/runs/return_home_screen_event.png", s_final, sync=True)
+        save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_final, sync=True)
         cached_ret = self.ui_cache.get_pos("return_home_btn", self.device.width, self.device.height)
         log.info("🎯 Pulsando Return Home usando UI Cache en %s...", cached_ret)
         self.device.tap(cached_ret[0], cached_ret[1], humanize=False)
@@ -464,8 +474,8 @@ class ClashStateMachine:
                 target_destruction_pct = edrag_cfg.get("target_destruction_percent", 70)
 
                 cur_atk = self.ledger.attacks_completed + 1
-                import os, cv2
-                os.makedirs("logs/runs", exist_ok=True)
+                runs_dir = self._resolve_project_path("logs/runs")
+                os.makedirs(runs_dir, exist_ok=True)
 
                 # Si la estrategia ya activó salida anticipada (meta cumplida / fin / estancamiento durante oleadas)
                 if getattr(self.edrag_deployer, "_early_exit_triggered", False):
@@ -476,7 +486,7 @@ class ClashStateMachine:
                     )
                     s_end = self.device.screenshot()
                     if s_end is not None:
-                        save_debug_image_async(f"logs/runs/battle_end_edrag_atk{cur_atk}.png", s_end)
+                        save_debug_image_async(os.path.join(runs_dir, f"battle_end_edrag_atk{cur_atk}.png"), s_end)
                     self.finish_battle_sequence(allow_surrender=allow_early)
                     self.state = BotState.COLLECTING_LOOT
                     return
@@ -503,7 +513,7 @@ class ClashStateMachine:
                     # Tomar capturas periódicas cada 6s para auditoría visual completa de la batalla
                     if elapsed - last_snap >= 6.0 and screen is not None:
                         last_snap = elapsed
-                        save_debug_image_async(f"logs/runs/battle_progress_edrag_atk{cur_atk}_{int(elapsed)}s.png", screen)
+                        save_debug_image_async(os.path.join(runs_dir, f"battle_progress_edrag_atk{cur_atk}_{int(elapsed)}s.png"), screen)
 
                     # Si la batalla termina sola (100% destrucción, fin de tropas o tiempo agotado)
                     if self.vision.find_any(screen, self.tpl_return_homes + self.tpl_claim_rewards, threshold=0.72, zona="MITAD_INFERIOR"):
@@ -545,7 +555,7 @@ class ClashStateMachine:
 
                 s_end = self.device.screenshot()
                 if s_end is not None:
-                    save_debug_image_async(f"logs/runs/battle_end_edrag_atk{cur_atk}.png", s_end)
+                    save_debug_image_async(os.path.join(runs_dir, f"battle_end_edrag_atk{cur_atk}.png"), s_end)
 
                 # Rendición controlada ultrarrápida o retorno inmediato
                 self.finish_battle_sequence(allow_surrender=early_exit_triggered)
@@ -570,7 +580,7 @@ class ClashStateMachine:
                     elapsed = time.monotonic() - t0
                     if screen is not None:
                         cur_atk = self.ledger.attacks_completed + 1
-                        save_debug_image_async(f"logs/runs/battle_progress_atk{cur_atk}.png", screen)
+                        save_debug_image_async(self._resolve_project_path(f"logs/runs/battle_progress_atk{cur_atk}.png"), screen)
                         try:
                             loot = self.reader.read_enemy_loot(screen)
                             g = loot.get("gold") or 0
@@ -602,7 +612,7 @@ class ClashStateMachine:
                 s_end = self.device.screenshot()
                 if s_end is not None:
                     cur_atk = self.ledger.attacks_completed + 1
-                    save_debug_image_async(f"logs/runs/battle_end_atk{cur_atk}.png", s_end)
+                    save_debug_image_async(self._resolve_project_path(f"logs/runs/battle_end_atk{cur_atk}.png"), s_end)
 
                 # Ejecutar secuencia de cierre ultrarrápida si se vació el botín o allow_surrender está activo
                 allow_surrender_cfg = SETTINGS.get("attack", {}).get("allow_surrender", True)

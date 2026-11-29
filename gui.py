@@ -96,11 +96,15 @@ def sync_settings(
     loot["min_gold"] = int(min_gold)
     loot["min_elixir"] = int(min_elixir)
     loot["min_dark_elixir"] = int(min_dark)
-    loot["min_loot"] = {
-        "gold": int(min_gold),
-        "elixir": int(min_elixir),
-        "dark": int(min_dark),
-    }
+    min_loot = loot.get("min_loot")
+    if not isinstance(min_loot, dict):
+        min_loot = {}
+    min_loot["gold"] = int(min_gold)
+    min_loot["elixir"] = int(min_elixir)
+    min_loot["dark"] = int(min_dark)
+    if "dark_elixir" in min_loot:
+        min_loot["dark_elixir"] = int(min_dark)
+    loot["min_loot"] = min_loot
 
     # 3. Attack
     atk = settings.setdefault("attack", {})

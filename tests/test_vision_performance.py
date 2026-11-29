@@ -254,6 +254,36 @@ class TestVisionPerformance(unittest.TestCase):
             roi_img = cv2.imread(fail_sample)
             self.assertEqual(reader._read_number_from_roi(roi_img, key="own_gold"), 5747681)
 
+    def test_08_to_gray_handles_hw1_and_find_template_caches_gray_per_frame(self):
+        """to_gray soporta arrays (H, W, 1) y find_template reutiliza escala de grises por frame."""
+        from unittest.mock import patch
+
+        hw1 = np.full((120, 200, 1), 137, dtype=np.uint8)
+        gray_1 = Vision.to_gray(hw1)
+        self.assertEqual(gray_1.ndim, 2)
+        self.assertEqual(gray_1.shape, (120, 200))
+        self.assertEqual(int(gray_1[10, 10]), 137)
+
+        v = Vision()
+        tpl_path = "assets/buttons/next_btn.png"
+        frame_bgr = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        frame_bgr_2 = np.zeros((1080, 2400, 3), dtype=np.uint8)
+
+        with patch.object(v, "to_gray", wraps=v.to_gray) as spy_gray:
+            v.find_template(frame_bgr, tpl_path, zona="COMPLETA")
+            v.find_template(frame_bgr, tpl_path, zona="MITAD_INFERIOR")
+            v.find_template(frame_bgr, tpl_path, zona="ESQUINA_INF_DER")
+            self.assertEqual(spy_gray.call_count, 1, "No debe reconvertir el mismo frame BGR repetidamente")
+
+            # Nuevo frame distinto debe invalidar caché de 1 frame
+            v.find_template(frame_bgr_2, tpl_path, zona="COMPLETA")
+            self.assertEqual(spy_gray.call_count, 2)
+
+            # Pasar screen_gray explícito no vuelve a convertir frame_bgr
+            pre_gray = np.zeros((1080, 2400), dtype=np.uint8)
+            with patch("core.vision.cv2.cvtColor", side_effect=AssertionError("No debe llamar cvtColor con screen_gray 2D")):
+                v.find_template(frame_bgr, tpl_path, zona="COMPLETA", screen_gray=pre_gray)
+
 
 if __name__ == "__main__":
     unittest.main()

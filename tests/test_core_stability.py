@@ -278,6 +278,71 @@ class TestStateMachineCoreStability(unittest.TestCase):
                 f"El template configurado en tpl_return_homes no existe físicamente: {tpl_path}",
             )
 
+    def test_state_machine_paths_resolved_via_project_root_outside_cwd(self):
+        """Las rutas de plantillas y logs en ClashStateMachine no dependen del directorio actual (cwd)."""
+        import os
+        import tempfile
+
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                os.chdir(tmpdir)
+                sm_outside = ClashStateMachine(self.mock_device, self.mock_vision)
+                self.assertTrue(len(sm_outside.tpl_return_homes) >= 1)
+                for p in sm_outside.tpl_return_homes:
+                    self.assertTrue(os.path.isabs(p))
+                    self.assertTrue(p.startswith(os.path.normpath(config.PROJECT_ROOT)))
+                    self.assertTrue(os.path.exists(p))
+                self.assertTrue(
+                    sm_outside._resolve_project_path("logs/runs/test.png").startswith(
+                        os.path.normpath(config.PROJECT_ROOT)
+                    )
+                )
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_device_screenshot_separates_save_path_and_format(self):
+        """Device.screenshot separa save_path y format sin mezclarlos ni enmascarar formatos inválidos."""
+        import os
+        import tempfile
+        from pathlib import Path
+
+        dev = Device()
+        dev.d = MagicMock()
+        dummy_bgr = np.zeros((100, 200, 3), dtype=np.uint8)
+        dev.d.screenshot.side_effect = [dummy_bgr, b"PNG_BYTES", dummy_bgr, dummy_bgr]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Formato 'opencv' explícito
+            out1 = dev.screenshot("opencv")
+            self.assertEqual(out1.shape, (100, 200, 3))
+            dev.d.screenshot.assert_called_with(format="opencv")
+
+            # 2. Formato 'raw' con save_path independiente hacia subdirectorio inexistente
+            raw_path = os.path.join(tmpdir, "nested", "shot.bin")
+            out2 = dev.screenshot("raw", save_path=raw_path)
+            self.assertEqual(out2, b"PNG_BYTES")
+            dev.d.screenshot.assert_called_with(format="raw")
+            with open(raw_path, "rb") as f:
+                self.assertEqual(f.read(), b"PNG_BYTES")
+
+            # 3. Path object como target (e.g. .bmp) mantiene format="opencv" y guarda archivo
+            bmp_path = Path(tmpdir) / "frame.bmp"
+            dev.screenshot(bmp_path)
+            dev.d.screenshot.assert_called_with(format="opencv")
+            self.assertTrue(bmp_path.exists())
+
+            # 4. Formato explícito separado del target de archivo
+            png_path = os.path.join(tmpdir, "explicit.png")
+            dev.screenshot(png_path, format="opencv")
+            self.assertTrue(os.path.exists(png_path))
+
+        # 5. Formato inválido falla inmediatamente con ValueError sin reconectar ADB
+        dev._reconnect = MagicMock()
+        with self.assertRaises(ValueError):
+            dev.screenshot("invalid_format_name")
+        dev._reconnect.assert_not_called()
+
     def test_finish_battle_sequence_claim_reward_triggers_wait_and_tap_return_home(self):
         """
         Al detectar Claim Reward de evento, finish_battle_sequence debe reclamar el cofre

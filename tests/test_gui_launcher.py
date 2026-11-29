@@ -109,6 +109,41 @@ class TestGuiSettingsSync(unittest.TestCase):
         self.assertEqual(saved["attack"]["target_resource"], "dark")
         self.assertEqual(saved["attack"]["attack_strategy"], "edrag_rush")
 
+    def test_sync_settings_merges_min_loot_preserving_subkeys(self):
+        """sync_settings actualiza min_loot por clave sin perder sub-claves previas como dark_elixir."""
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["loot_criteria"]["min_loot"] = {
+            "gold": 500000,
+            "elixir": 500000,
+            "dark": 4000,
+            "dark_elixir": 4000,
+            "custom_tag": "preserve_me",
+        }
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+        sync_settings(
+            config_path=self.config_path,
+            wall_upgrade_enabled=True,
+            target_resource="all",
+            include_town_hall=True,
+            min_gold=900000,
+            min_elixir=850000,
+            min_dark=8500,
+            attack_strategy="sneaky_farming",
+        )
+
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+
+        min_loot = saved["loot_criteria"]["min_loot"]
+        self.assertEqual(min_loot["gold"], 900000)
+        self.assertEqual(min_loot["elixir"], 850000)
+        self.assertEqual(min_loot["dark"], 8500)
+        self.assertEqual(min_loot["dark_elixir"], 8500)
+        self.assertEqual(min_loot["custom_tag"], "preserve_me")
+
 
 class TestBotProcessController(unittest.TestCase):
     """Verifica el control de subprocesos, streaming de logs y terminación."""

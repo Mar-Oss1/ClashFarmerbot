@@ -74,20 +74,58 @@ class Device:
         log.critical("No se pudo reconectar con ADB tras %d intentos.", _MAX_RECONNECT)
         return False
 
-    def screenshot(self, target: str = "opencv") -> np.ndarray:
-        save_path = None
-        fmt = target
-        if target.lower().endswith((".png", ".jpg", ".jpeg")):
-            save_path = target
-            fmt = "opencv"
+    _VALID_SCREENSHOT_FORMATS = ("opencv", "raw", "pillow")
+
+    def screenshot(
+        self,
+        target: str | os.PathLike = "opencv",
+        *,
+        save_path: str | os.PathLike | None = None,
+        format: str | None = None,
+    ) -> np.ndarray | bytes | Image.Image:
+        out_path: str | None = os.fspath(save_path) if save_path is not None else None
+        if isinstance(target, os.PathLike):
+            if out_path is None:
+                out_path = os.fspath(target)
+            fmt = (format or "opencv").strip().lower()
+        elif isinstance(target, str):
+            target_str = target.strip()
+            target_lower = target_str.lower()
+            is_path_like = (
+                target_lower.endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp"))
+                or "/" in target_str
+                or "\\" in target_str
+            )
+            if is_path_like:
+                if out_path is None:
+                    out_path = target_str
+                fmt = (format or "opencv").strip().lower()
+            else:
+                fmt = (format or target_lower or "opencv").strip().lower()
+        else:
+            raise TypeError(f"Tipo no soportado para target en screenshot: {type(target)}")
+
+        if fmt not in self._VALID_SCREENSHOT_FORMATS:
+            raise ValueError(
+                f"Formato de screenshot inválido: {fmt!r}. Use uno de {self._VALID_SCREENSHOT_FORMATS}"
+            )
 
         for intento in range(_MAX_RECONNECT):
             try:
                 img = self.d.screenshot(format=fmt)
-                if isinstance(img, np.ndarray) and img.shape[1] > 0:
+                if isinstance(img, np.ndarray) and img.ndim >= 2 and img.shape[1] > 0:
                     self.height, self.width = img.shape[:2]
-                if save_path is not None and isinstance(img, np.ndarray):
-                    cv2.imwrite(save_path, img)
+                if out_path is not None:
+                    parent = os.path.dirname(out_path)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    if fmt == "raw" and isinstance(img, (bytes, bytearray)):
+                        with open(out_path, "wb") as f:
+                            f.write(img)
+                    elif isinstance(img, np.ndarray):
+                        cv2.imwrite(out_path, img)
+                    elif isinstance(img, Image.Image):
+                        img.save(out_path)
                 return img
             except Exception as e:
                 log.warning("Error en screenshot (intento %d): %s", intento + 1, e)

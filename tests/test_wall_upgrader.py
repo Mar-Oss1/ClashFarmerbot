@@ -1004,6 +1004,52 @@ class TestWallUpgraderBatchRangeAndSpeed(unittest.TestCase):
         self.assertEqual(len(upgrade_taps), 0)
         self.assertEqual(len(confirm_taps), 0)
 
+    def test_agile_cycle_limit_and_first_add_tap_skips_redundant_delay(self):
+        """Los topes por ciclo permiten tandas amplias (>50) y el primer +1 evita espera redundante."""
+        from core.config import SETTINGS
+
+        self.assertGreaterEqual(int(SETTINGS["economy"]["wall_max_upgrades_per_cycle"]), 100)
+        self.assertGreaterEqual(int(SETTINGS["economy"]["wall_max_upgrades_upper_limit"]), 80)
+        self.assertGreaterEqual(self.upgrader.resolve_max_walls_per_cycle(), 100)
+
+        self._configure_standard_wall_ui()
+        self.upgrader._session_filters = {"gold": True, "elixir": False, "perm": True}
+        called_keys = []
+        orig_pause = self.upgrader._controlled_pause
+
+        def _spy_pause(config_key, default_sec, min_safe_sec=0.04, spread=0.15):
+            called_keys.append(config_key)
+            return 0.0
+
+        with patch.object(self.upgrader, "_controlled_pause", side_effect=_spy_pause), \
+             patch.object(self.upgrader, "_is_cost_affordable", return_value=True), \
+             patch.object(self.upgrader, "_find_upgrade_buttons_left_to_right", return_value=[(1030, 842), (1240, 840)]):
+            ok = self.upgrader.upgrade_wall("gold", max_walls=3, source_level=6, target_level=7)
+
+        self.assertTrue(ok)
+        self.assertEqual(self.upgrader.last_upgraded_count, 3)
+        # 3 muros = 2 taps de '+1': el primero omite wall_add_tap_delay_sec y solo el segundo lo usa
+        self.assertEqual(called_keys.count("wall_add_tap_delay_sec"), 1)
+        self.assertEqual(called_keys.count("wall_add_settle_sec"), 2)
+
+        # Secuencia completa con muros de nivel medio puede superar 50 en un ciclo entre Gold + Elixir (ej. 55 + 60 = 115)
+        pass_idx = {"gold": 0, "elixir": 0}
+        with patch.object(self.upgrader, "upgrade_wall") as mock_uw:
+            def _pass_done(*args, **kwargs):
+                res_k = kwargs.get("resource_type", "gold")
+                pass_idx[res_k] = pass_idx.get(res_k, 0) + 1
+                if res_k == "gold" and pass_idx[res_k] == 2:
+                    self.upgrader.last_upgraded_count = 25
+                    self.upgrader.last_stop_reason = "insufficient_resources"
+                else:
+                    self.upgrader.last_upgraded_count = kwargs.get("max_walls", 30)
+                    self.upgrader.last_stop_reason = "pass_limit_reached"
+                return True
+            mock_uw.side_effect = _pass_done
+            res = self.upgrader.upgrade_walls_sequence(resources=["gold", "elixir"], source_level=6, target_level=7)
+        self.assertEqual(res, {"gold": True, "elixir": True})
+        self.assertGreaterEqual(mock_uw.call_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

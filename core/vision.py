@@ -44,12 +44,35 @@ class Vision:
     def __init__(self, threshold: float = 0.80):
         self.threshold = threshold
         self._template_cache: dict[str, tuple[np.ndarray, tuple[int, int]]] = {}
+        self._last_gray_cache: tuple[int, tuple[int, ...], object, object, np.ndarray] | None = None
+
+    @staticmethod
+    def _normalize_template_key(template_path: str) -> str:
+        ruta_absoluta = (
+            os.path.normpath(template_path)
+            if os.path.isabs(template_path)
+            else os.path.normpath(os.path.join(PROJECT_ROOT, template_path))
+        )
+        try:
+            rel = os.path.relpath(ruta_absoluta, PROJECT_ROOT)
+            if not rel.startswith(".."):
+                return rel.replace("\\", "/")
+        except ValueError:
+            pass
+        return ruta_absoluta
 
     def _load_template(self, template_path: str) -> tuple[np.ndarray, tuple[int, int]] | None:
+        cache_key = self._normalize_template_key(template_path)
+        if cache_key in self._template_cache:
+            return self._template_cache[cache_key]
         if template_path in self._template_cache:
             return self._template_cache[template_path]
 
-        ruta_absoluta = os.path.join(PROJECT_ROOT, template_path)
+        ruta_absoluta = (
+            template_path
+            if os.path.isabs(template_path)
+            else os.path.join(PROJECT_ROOT, template_path)
+        )
         if not os.path.exists(ruta_absoluta):
             log.debug("Template no encontrado: %s", ruta_absoluta)
             return None
@@ -60,8 +83,9 @@ class Vision:
             return None
 
         h, w = template.shape
-        self._template_cache[template_path] = (template, (h, w))
-        return self._template_cache[template_path]
+        entry = (template, (h, w))
+        self._template_cache[cache_key] = entry
+        return entry
 
     def preload_templates(self, template_dir: str = "assets"):
         ruta_abs = os.path.join(PROJECT_ROOT, template_dir)
@@ -80,19 +104,54 @@ class Vision:
 
     def clear_cache(self):
         self._template_cache.clear()
+        self._last_gray_cache = None
 
     @staticmethod
     def to_gray(image) -> np.ndarray:
         if isinstance(image, np.ndarray):
             if image.ndim == 2:
                 return image
-            elif image.shape[2] == 3:
-                return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            elif image.shape[2] == 4:
-                return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+            elif image.ndim == 3:
+                if image.shape[2] == 1:
+                    return image[:, :, 0]
+                elif image.shape[2] == 3:
+                    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                elif image.shape[2] == 4:
+                    return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
         elif isinstance(image, Image.Image):
-            return cv2.cvtColor(np.array(image), cv2.COLOR_RGB2GRAY)
+            arr = np.array(image)
+            if arr.ndim == 2:
+                return arr
+            if arr.ndim == 3 and arr.shape[2] == 1:
+                return arr[:, :, 0]
+            if arr.ndim == 3 and arr.shape[2] == 4:
+                return cv2.cvtColor(arr, cv2.COLOR_RGBA2GRAY)
+            return cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
         raise TypeError(f"Formato de imagen no soportado: {type(image)}")
+
+    def _get_screen_gray(self, screenshot) -> np.ndarray:
+        """
+        Retorna la versión en escala de grises de `screenshot`, reutilizando un caché
+        acotado de 1 frame por identidad (`id(screenshot)` + `shape` + `dtype`) para evitar
+        reconversiones repetidas en llamadas consecutivas sobre la misma captura.
+        """
+        if isinstance(screenshot, np.ndarray):
+            if screenshot.ndim == 2:
+                return screenshot
+            cache = getattr(self, "_last_gray_cache", None)
+            if cache is not None:
+                c_id, c_shape, c_dtype, c_ref, c_gray = cache
+                if (
+                    id(screenshot) == c_id
+                    and screenshot is c_ref
+                    and screenshot.shape == c_shape
+                    and screenshot.dtype == c_dtype
+                ):
+                    return c_gray
+            gray = self.to_gray(screenshot)
+            self._last_gray_cache = (id(screenshot), screenshot.shape, screenshot.dtype, screenshot, gray)
+            return gray
+        return self.to_gray(screenshot)
 
     @staticmethod
     def _crop_zone(screen_gray: np.ndarray, zona: str) -> tuple[np.ndarray, int, int]:
@@ -122,7 +181,8 @@ class Vision:
         screenshot,
         template_path: str,
         threshold: float | None = None,
-        zona: str = "COMPLETA"
+        zona: str = "COMPLETA",
+        screen_gray: np.ndarray | None = None,
     ) -> tuple[int, int] | None:
         threshold = threshold if threshold is not None else self.threshold
         cached = self._load_template(template_path)
@@ -130,9 +190,9 @@ class Vision:
             return None
 
         template_gray, (h, w) = cached
-        screen_gray = self.to_gray(screenshot)
+        active_gray = self.to_gray(screen_gray) if screen_gray is not None else self._get_screen_gray(screenshot)
 
-        search_area, offset_x, offset_y = self._crop_zone(screen_gray, zona)
+        search_area, offset_x, offset_y = self._crop_zone(active_gray, zona)
 
         if search_area.shape[0] >= h and search_area.shape[1] >= w:
             res = cv2.matchTemplate(search_area, template_gray, cv2.TM_CCOEFF_NORMED)
@@ -163,7 +223,7 @@ class Vision:
             cached = self._load_template(template_path)
             if cached is not None:
                 tpl_gray, _ = cached
-                screen_gray = self.to_gray(screenshot)
+                screen_gray = self._get_screen_gray(screenshot)
                 pos = ui_cache.micro_verify(screen_gray, cache_name, tpl_gray, threshold=threshold)
                 if pos:
                     return pos
@@ -182,7 +242,7 @@ class Vision:
         zona: str = "COMPLETA"
     ) -> tuple[str, int, int] | None:
         threshold = threshold if threshold is not None else self.threshold
-        screen_gray = self.to_gray(screenshot)
+        screen_gray = self._get_screen_gray(screenshot)
 
         for path in template_paths:
             pos = self.find_template(screen_gray, path, threshold=threshold, zona=zona)
