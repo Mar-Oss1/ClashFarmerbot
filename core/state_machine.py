@@ -759,7 +759,14 @@ class ClashStateMachine:
             if self.active_army_type == "edrag_rush":
                 success = self.edrag_deployer.execute_attack()
             else:
+                self.deployer._exterior_only_exit = False
+                self.deployer._early_exit_reason = ""
                 success = self.deployer.execute_attack()
+                if getattr(self.deployer, "_exterior_only_exit", False):
+                    self._attack_end_reason = (
+                        getattr(self.deployer, "_early_exit_reason", "exterior_clear_only")
+                        or "exterior_clear_only"
+                    )
 
             # Monitoreo de salud de detectores (yolo / wall_seg) para Circuit Breaker
             yolo_ok = getattr(active_deployer, "_last_yolo_ok", None)
@@ -822,6 +829,11 @@ class ClashStateMachine:
                 last_damage_increase_time = float(inc_ts) if isinstance(inc_ts, (int, float)) else t0
                 early_exit_triggered = False
                 edrag_end_reason = "timeout"
+                atk_cfg = SETTINGS.get("attack", {})
+                low_g = int(edrag_cfg.get("early_exit_low_loot_gold", atk_cfg.get("early_exit_low_loot_gold", 50000)))
+                low_e = int(edrag_cfg.get("early_exit_low_loot_elixir", atk_cfg.get("early_exit_low_loot_elixir", 50000)))
+                low_d = int(edrag_cfg.get("early_exit_low_loot_dark", atk_cfg.get("early_exit_low_loot_dark", 500)))
+                low_stall_sec = float(edrag_cfg.get("early_exit_stall_sec", atk_cfg.get("early_exit_stall_sec", 4.0)))
 
                 while time.monotonic() - t0 < max_sec:
                     screen = self.device.screenshot()
@@ -839,7 +851,7 @@ class ClashStateMachine:
                         edrag_end_reason = "natural_end"
                         break
 
-                    # Watchdog de daño:
+                    # Watchdog de daño y botín bajo:
                     if screen is not None:
                         pct = self.damage_reader.read_destruction_percentage(screen)
                         if pct is not None:
@@ -857,6 +869,22 @@ class ClashStateMachine:
                                 early_exit_triggered = True
                                 edrag_end_reason = "target_destruction"
                                 break
+
+                        # 🎯 CONDICIÓN 1B: Botín restante bajo + destrucción estancada >= early_exit_stall_sec
+                        if (now - last_damage_increase_time) >= low_stall_sec:
+                            try:
+                                from attack.deployment_strategy import is_loot_below_thresholds
+                                loot_now = self.reader.read_enemy_loot(screen)
+                                if is_loot_below_thresholds(loot_now, low_g, low_e, low_d):
+                                    log.info(
+                                        "⚡ Botín restante bajo (%s) y destrucción estancada %.1fs — cierre anticipado (low_loot_stalled).",
+                                        loot_now, now - last_damage_increase_time,
+                                    )
+                                    early_exit_triggered = True
+                                    edrag_end_reason = "low_loot_stalled"
+                                    break
+                            except Exception:
+                                pass
 
                     # 🎯 CONDICIÓN 2: Estancamiento de daño por >= stagnation_timeout segundos
                     if elapsed >= min_combat_sec:
@@ -890,13 +918,22 @@ class ClashStateMachine:
                 self.finish_battle_sequence(allow_surrender=early_exit_triggered)
                 self.state = BotState.COLLECTING_LOOT
             else:
-                wait_sec = SETTINGS.get("attack", {}).get("post_deploy_wait_sec", 10)
+                atk_cfg = SETTINGS.get("attack", {})
+                wait_sec = atk_cfg.get("post_deploy_wait_sec", 10)
+                low_g = int(atk_cfg.get("early_exit_low_loot_gold", 50000))
+                low_e = int(atk_cfg.get("early_exit_low_loot_elixir", 50000))
+                low_d = int(atk_cfg.get("early_exit_low_loot_dark", 500))
+                low_stall_sec = float(atk_cfg.get("early_exit_stall_sec", 4.0))
+
                 early_exit = False
+                early_exit_reason_sneaky = "early_loot_exit"
                 natural_end = False
                 log.info("Esperando %ds para limpieza de recolectores por las tropas...", wait_sec)
                 t0 = time.monotonic()
                 last_loot: tuple[int, int, int] | None = None
                 consecutive_same_loot = 0
+                last_damage: int | None = None
+                last_damage_increase_time = t0
 
                 while time.monotonic() - t0 < wait_sec:
                     screen = self.device.screenshot()
@@ -906,32 +943,56 @@ class ClashStateMachine:
                         natural_end = True
                         break
 
-                    elapsed = time.monotonic() - t0
+                    now = time.monotonic()
+                    elapsed = now - t0
                     if screen is not None:
                         cur_atk = self.ledger.attacks_completed + 1
                         save_debug_image_async(self._resolve_project_path(f"logs/runs/battle_progress_atk{cur_atk}.png"), screen)
                         try:
+                            pct = self.damage_reader.read_destruction_percentage(screen)
+                            if pct is not None and (last_damage is None or pct > last_damage):
+                                last_damage = pct
+                                last_damage_increase_time = now
+                        except Exception:
+                            pass
+                        try:
+                            from attack.deployment_strategy import is_loot_known, is_loot_below_thresholds
                             loot = self.reader.read_enemy_loot(screen)
-                            g = loot.get("gold") or 0
-                            e = loot.get("elixir") or 0
-                            d = loot.get("dark_elixir") or 0
-                            total_loot = g + e + d
-                            if total_loot == 0 and elapsed >= 3.0:
-                                log.info("⚡ Botín rival vaciado al 100% (0 recursos restantes) — ejecutando rendición inmediata!")
-                                early_exit = True
-                                break
+                            if is_loot_known(loot):
+                                g = int(loot["gold"])
+                                e = int(loot["elixir"])
+                                d = int(loot["dark_elixir"])
+                                total_loot = g + e + d
+                                if total_loot == 0 and elapsed >= 3.0:
+                                    log.info("⚡ Botín rival vaciado al 100% (0 recursos restantes) — ejecutando rendición inmediata!")
+                                    early_exit = True
+                                    early_exit_reason_sneaky = "early_loot_exit"
+                                    break
 
-                            current_loot = (g, e, d)
-                            if elapsed >= 5.0:
-                                if last_loot is not None and current_loot == last_loot:
-                                    consecutive_same_loot += 1
-                                    if consecutive_same_loot >= 2:
-                                        log.info("⚡ Botín estancado tras saqueo — ejecutando rendición anticipada!")
-                                        early_exit = True
-                                        break
-                                else:
-                                    consecutive_same_loot = 0
-                                last_loot = current_loot
+                                if (
+                                    (now - last_damage_increase_time) >= low_stall_sec
+                                    and is_loot_below_thresholds(loot, low_g, low_e, low_d)
+                                ):
+                                    log.info(
+                                        "⚡ Botín restante bajo (%s) y destrucción estancada %.1fs — cierre anticipado (low_loot_stalled).",
+                                        loot, now - last_damage_increase_time,
+                                    )
+                                    early_exit = True
+                                    early_exit_reason_sneaky = "low_loot_stalled"
+                                    break
+
+                                current_loot = (g, e, d)
+                                if elapsed >= 5.0:
+                                    if last_loot is not None and current_loot == last_loot:
+                                        consecutive_same_loot += 1
+                                        if consecutive_same_loot >= 2:
+                                            log.info("⚡ Botín estancado tras saqueo — ejecutando rendición anticipada!")
+                                            early_exit = True
+                                            early_exit_reason_sneaky = "early_loot_exit"
+                                            break
+                                    else:
+                                        consecutive_same_loot = 0
+                                    last_loot = current_loot
                         except Exception as e_loot:
                             log.debug("Error leyendo botín en espera post-ataque: %s", e_loot)
 
@@ -942,15 +1003,21 @@ class ClashStateMachine:
                 if s_end is not None:
                     cur_atk = self.ledger.attacks_completed + 1
                     save_debug_image_async(self._resolve_project_path(f"logs/runs/battle_end_atk{cur_atk}.png"), s_end)
-                    try:
-                        self._attack_destruction_pct = self.damage_reader.read_destruction_percentage(s_end)
-                    except Exception:
-                        pass
+                    if last_damage is None:
+                        try:
+                            last_damage = self.damage_reader.read_destruction_percentage(s_end)
+                        except Exception:
+                            pass
+                self._attack_destruction_pct = last_damage
 
                 if natural_end:
                     self._attack_end_reason = "natural_end"
+                elif early_exit and early_exit_reason_sneaky == "low_loot_stalled":
+                    self._attack_end_reason = "low_loot_stalled"
+                elif getattr(self.deployer, "_exterior_only_exit", False):
+                    self._attack_end_reason = "exterior_clear_only"
                 elif early_exit:
-                    self._attack_end_reason = "early_loot_exit"
+                    self._attack_end_reason = early_exit_reason_sneaky
                 else:
                     self._attack_end_reason = "completed"
 

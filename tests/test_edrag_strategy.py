@@ -761,6 +761,97 @@ class TestEDragStrategy(unittest.TestCase):
         for sx, sy in sweep_arg:
             self.assertTrue(120 <= sx <= 2280 and 140 <= sy <= 750, f"Sweep Sur cayó en franja inferior vetada: {(sx, sy)}")
 
+    def test_early_exit_low_loot_stalled_triggers_and_records_telemetry(self):
+        """(a) Cierre anticipado si botín restante cae bajo umbrales y destrucción lleva estancada >= early_exit_stall_sec."""
+        import tempfile
+        from core.circuit_breaker import CircuitBreaker
+        from core.state_machine import BotState, ClashStateMachine
+        from core.telemetry import Telemetry
+
+        fake_dmg = MagicMock()
+        fake_dmg.read_destruction_percentage.return_value = 55
+        self.strategy._damage_reader = fake_dmg
+
+        fake_rr = MagicMock()
+        fake_rr.read_enemy_loot.return_value = {
+            "gold": 12_000,
+            "elixir": 18_000,
+            "dark_elixir": 120,
+        }
+        self.strategy._resource_reader = fake_rr
+        self.strategy._last_damage_pct = 55
+        self.strategy._last_damage_increase_ts = 10.0
+
+        with unittest.mock.patch("attack.edrag_strategy.time.monotonic", return_value=15.0):
+            abort, reason = self.strategy.should_abort_attack(self.dummy_screen, elapsed_sec=6.0)
+        self.assertTrue(abort)
+        self.assertEqual(reason, "low_loot_stalled")
+
+        # Verificar integración en ClashStateMachine (WAITING_BATTLE_END -> COLLECTING_LOOT -> SQLite end_reason='low_loot_stalled')
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tel = Telemetry(db_path=os.path.join(tmpdir, "tel.db"))
+            cb = CircuitBreaker(threshold=3, fails_dir=os.path.join(tmpdir, "fails"), safe_pause_sec=0)
+            sm = ClashStateMachine(self.mock_device, self.vision, telemetry=tel, circuit_breaker=cb)
+            sm.active_army_type = "edrag_rush"
+            sm.edrag_deployer = self.strategy
+            sm.state = BotState.WAITING_BATTLE_END
+            sm._attack_in_progress = True
+            sm._attack_start_mono = 0.0
+            sm.damage_reader = fake_dmg
+            sm.reader = fake_rr
+            sm.finish_battle_sequence = MagicMock()
+
+            t_clock = [0.0]
+            def fake_mono():
+                val = t_clock[0]
+                t_clock[0] += 2.5
+                return val
+
+            with unittest.mock.patch("core.state_machine.save_debug_image_async"), \
+                 unittest.mock.patch("core.state_machine.time.sleep", return_value=None), \
+                 unittest.mock.patch("core.state_machine.time.monotonic", side_effect=fake_mono):
+                sm._tick()
+
+            sm.finish_battle_sequence.assert_called_once_with(allow_surrender=True)
+            self.assertEqual(sm._attack_end_reason, "low_loot_stalled")
+            sm._record_attack_telemetry(loot_gain={"gold": 500_000, "elixir": 500_000, "dark_elixir": 5_000})
+            attacks = tel.get_attacks()
+            self.assertEqual(len(attacks), 1)
+            self.assertEqual(attacks[0]["end_reason"], "low_loot_stalled")
+
+    def test_no_early_exit_when_loot_high_or_ocr_none_despite_stall(self):
+        """(b) NO cierra anticipadamente si aún queda botín alto o si OCR devuelve None aunque se estanque brevemente."""
+        fake_dmg = MagicMock()
+        fake_dmg.read_destruction_percentage.return_value = 48
+        self.strategy._damage_reader = fake_dmg
+
+        fake_rr = MagicMock()
+        self.strategy._resource_reader = fake_rr
+        self.strategy._last_damage_pct = 48
+        self.strategy._last_damage_increase_ts = 10.0
+
+        # Caso 1: Botín alto todavía disponible, estancamiento breve (4.5s < min_combat_sec 12s)
+        fake_rr.read_enemy_loot.return_value = {
+            "gold": 350_000,
+            "elixir": 420_000,
+            "dark_elixir": 3_200,
+        }
+        with unittest.mock.patch("attack.edrag_strategy.time.monotonic", return_value=14.5):
+            abort_high, reason_high = self.strategy.should_abort_attack(self.dummy_screen, elapsed_sec=7.0)
+        self.assertFalse(abort_high)
+        self.assertEqual(reason_high, "")
+
+        # Caso 2: OCR devuelve None (frame sucio) -> botín desconocido, NO dispara low_loot_stalled
+        fake_rr.read_enemy_loot.return_value = {
+            "gold": None,
+            "elixir": 10_000,
+            "dark_elixir": 0,
+        }
+        with unittest.mock.patch("attack.edrag_strategy.time.monotonic", return_value=14.5):
+            abort_none, reason_none = self.strategy.should_abort_attack(self.dummy_screen, elapsed_sec=7.0)
+        self.assertFalse(abort_none)
+        self.assertEqual(reason_none, "")
+
 
 if __name__ == "__main__":
     unittest.main()

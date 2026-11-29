@@ -33,6 +33,55 @@ from typing import Optional
 
 log = get_logger("deployment")
 
+
+def is_loot_known(loot: dict | None) -> bool:
+    """Retorna True solo si OCR devolvió valores numéricos válidos para los 3 recursos."""
+    if not isinstance(loot, dict):
+        return False
+    return (
+        loot.get("gold") is not None
+        and loot.get("elixir") is not None
+        and loot.get("dark_elixir") is not None
+    )
+
+
+def is_loot_below_thresholds(
+    loot: dict | None,
+    min_gold: int,
+    min_elixir: int,
+    min_dark: int,
+) -> bool:
+    """
+    Evalúa si el botín restante visible cae por debajo de los umbrales mínimos.
+    Si el OCR falló (alguno es None), retorna False ('botín desconocido -> seguir flujo normal').
+    """
+    if not is_loot_known(loot):
+        return False
+    return (
+        int(loot["gold"]) < int(min_gold)
+        and int(loot["elixir"]) < int(min_elixir)
+        and int(loot["dark_elixir"]) < int(min_dark)
+    )
+
+
+def should_enter_core_from_loot(
+    loot: dict | None,
+    min_gold: int,
+    min_elixir: int,
+    min_dark: int,
+) -> bool:
+    """
+    Decide si vale la pena ejecutar Fase 2 (núcleo con Saltos) según el botín restante.
+    Si el OCR falló (None), retorna True ('botín desconocido -> seguir flujo normal').
+    """
+    if not is_loot_known(loot):
+        return True
+    return (
+        int(loot["gold"]) >= int(min_gold)
+        or int(loot["elixir"]) >= int(min_elixir)
+        or int(loot["dark_elixir"]) >= int(min_dark)
+    )
+
 # Paneo calibrado físicamente en pantalla de 2400x1080:
 # Eje X centrado en 0.50 (X=1200) para no tocar HUD, botones de rendición ni recursos.
 # 1. Del Centro (tras zoom) hacia el Sur: arrastre hacia arriba (0.68 -> 0.30)
@@ -932,6 +981,9 @@ class DeploymentStrategy:
         self._troop_inventory: dict[str, int] = {}
         self._battle_start_ts: float | None = None
         self._in_execute_attack: bool = False
+        self._resource_reader = None
+        self._exterior_only_exit: bool = False
+        self._early_exit_reason: str = ""
         self.target_resource: str = SETTINGS.get("attack", {}).get(
             "target_resource",
             SETTINGS.get("loot_criteria", {}).get("target_resource", "all")
@@ -951,6 +1003,12 @@ class DeploymentStrategy:
         total_sec = float(jb.get("battle_duration_sec", 180.0))
         elapsed = max(0.0, time.monotonic() - float(start_ts))
         return max(0.0, total_sec - elapsed)
+
+    def _get_resource_reader(self):
+        if getattr(self, "_resource_reader", None) is None:
+            from vision.resource_reader import ResourceReader
+            self._resource_reader = ResourceReader(self.vision)
+        return self._resource_reader
 
     def filter_detections_by_target_resource(
         self,
@@ -2798,6 +2856,9 @@ class DeploymentStrategy:
         precomputed_red: np.ndarray | None = None,
         unreviewed_flanks: list[str] | None = None,
         pending_flank_targets: list | None = None,
+        exterior_only: bool = False,
+        exclude_centers: set[tuple[int, int]] | list[tuple[int, int]] | None = None,
+        attacked_centers_out: list[tuple[int, int]] | None = None,
     ) -> tuple[int, list]:
         """
         Ejecuta un ciclo completo y autónomo de ataque sobre el viewport actual en pantalla:
@@ -2826,9 +2887,12 @@ class DeploymentStrategy:
         hud_mask = get_battle_hud_mask(h, w, include_drop_safe_strip=True)
 
         # Filtrar detecciones válidas en el campo visible (excluir barra opaca >=888 sin ocultar objetivos 751..887)
+        excluded_pts = list(exclude_centers) if exclude_centers else []
         valid_dets = []
         for d in raw_dets:
             cx, cy = d.center
+            if excluded_pts and any(math.hypot(cx - ex, cy - ey) < 25.0 for ex, ey in excluded_pts):
+                continue
             if 0 <= cy < h and 0 <= cx < w and hud_visible[cy, cx] == 0:
                 valid_dets.append(d)
 
@@ -2941,6 +3005,8 @@ class DeploymentStrategy:
                 # Si el drop queda dentro del HUD o dentro de la zona roja, marcar como no alcanzable en esta vista
                 if inside_red or drop_y < safe_y_min or drop_y > safe_y_max or hud_mask[drop_y, drop_x] > 0:
                     unreached_targets.append(d)
+                elif exterior_only and "collector" not in d.cls_name and self._storages_are_interior_locked([d], green_contour):
+                    unreached_targets.append(d)
                 else:
                     reachable_targets.append((d, (drop_x, drop_y)))
         finally:
@@ -2991,7 +3057,7 @@ class DeploymentStrategy:
             return 0, unreached_targets
 
         # 5. Si no se omiten hechizos, lanzar saltos según la zona (con presupuesto y reserva por flancos)
-        if not skip_spells:
+        if not skip_spells and not exterior_only:
             storages = [d for d, _ in reachable_targets if "storage" in d.cls_name or d.cls_name == "town_hall"]
             if zone_name == "CENTRO":
                 if self._storages_are_interior_locked(storages, green_contour):
@@ -3092,7 +3158,7 @@ class DeploymentStrategy:
 
         # 5.5. Despliegue de Súper Rompemuros para detonar Capa 1 exterior
         t_last_swb = None
-        use_swb = SETTINGS.get("attack", {}).get("use_super_wall_breakers", True)
+        use_swb = SETTINGS.get("attack", {}).get("use_super_wall_breakers", True) and not exterior_only
         swb_per_entry = int(SETTINGS.get("attack", {}).get("swb_per_entry", 2))
         swb_delay = float(SETTINGS.get("attack", {}).get("swb_sequence_delay_sec", 0.20))
         max_swb_breaches = int(SETTINGS.get("attack", {}).get("swb_max_breaches", 4))
@@ -3165,7 +3231,7 @@ class DeploymentStrategy:
                 t_last_swb = time.monotonic()
 
         # 5.6. Despliegue de Héroes de Vanguardia (Cualquier combinación de héroes activos) con Habilidades Simultáneas
-        use_heroes = SETTINGS.get("attack", {}).get("use_heroes", True)
+        use_heroes = SETTINGS.get("attack", {}).get("use_heroes", True) and not exterior_only
         if use_heroes and not getattr(self, "_heroes_deployed_in_battle", False):
             # Seleccionar la brecha primaria (punto de SWB, primer objetivo de botín mayor o anclaje seguro)
             if swb_drop_points:
@@ -3179,7 +3245,7 @@ class DeploymentStrategy:
             self._deploy_heroes_spearhead(hero_drop_x, hero_drop_y, safe_y_min, safe_y_max)
 
         # 5.7. Despliegue táctico de Hechizos de Aceleración vinculados preferentemente a Saltos
-        haste_per_breach = int(SETTINGS.get("attack", {}).get("haste_per_breach", 1))
+        haste_per_breach = 0 if exterior_only else int(SETTINGS.get("attack", {}).get("haste_per_breach", 1))
         if haste_per_breach > 0 and self._troop_inventory.get("haste", 0) > 0 and reachable_targets:
             haste_targets = [item for item in reachable_targets if "storage" in item[0].cls_name or item[0].cls_name == "town_hall"]
             if not haste_targets:
@@ -3450,6 +3516,8 @@ class DeploymentStrategy:
 
             total_deployed += deployed_here
             if not target_bounced_permanently and deployed_here > 0:
+                if attacked_centers_out is not None:
+                    attacked_centers_out.append((int(d.center[0]), int(d.center[1])))
                 deployed_drops_log.append({
                     "zone": zone_name,
                     "building": d.cls_name,
@@ -3495,6 +3563,8 @@ class DeploymentStrategy:
         self._used_jump_points.clear()
         self._heroes_deployed_in_battle = False
         self._last_red_zone_bounced = False
+        self._exterior_only_exit = False
+        self._early_exit_reason = ""
         if not getattr(self, "_in_execute_attack", False):
             self._frozen_deploy_masks = {}
             self._combat_zones = set()
@@ -3510,27 +3580,76 @@ class DeploymentStrategy:
         log.info("🚀 Iniciando Pipeline de Ataque por Zonas Autónomas (target_resource=%s)...", self.target_resource)
         log.info("📦 Inventario inicial: %s", self._troop_inventory)
 
-        enable_pan = SETTINGS.get("attack", {}).get("enable_camera_pan", True)
-        enable_full_cross_pan = SETTINGS.get("attack", {}).get("enable_full_cross_pan", True)
-        min_unreached = int(SETTINGS.get("attack", {}).get("min_unreached_targets_for_pan", 1))
-        configured_flanks = [f.lower() for f in SETTINGS.get("attack", {}).get("zone_attack_flanks", ["north", "south", "east", "west"])]
+        atk_cfg = SETTINGS.get("attack", {})
+        enable_pan = atk_cfg.get("enable_camera_pan", True)
+        enable_full_cross_pan = atk_cfg.get("enable_full_cross_pan", True)
+        min_unreached = int(atk_cfg.get("min_unreached_targets_for_pan", 1))
+        configured_flanks = [f.lower() for f in atk_cfg.get("zone_attack_flanks", ["north", "south", "east", "west"])]
+        two_phase_enabled = bool(atk_cfg.get("two_phase_sneaky_enabled", False))
 
-        # ── FASE 1: VISTA CENTRAL ─────────────────────────────────────────────
-        log.info("📍 --- FASE 1: Operando en Zona Central ---")
+        phase1_centers: list[tuple[int, int]] = []
+        phase1_deployed = 0
+        if two_phase_enabled:
+            log.info("📍 --- FASE 1 (Exterior sin Saltos): Limpiando periferia accesible ---")
+            phase1_deployed, phase1_unreached = self._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=deployed_drops_log,
+                skip_spells=True,
+                precomputed_screen=screen_centered,
+                precomputed_detections=detections,
+                precomputed_green=green_hull,
+                precomputed_red=red_contour,
+                unreviewed_flanks=configured_flanks if enable_pan else [],
+                exterior_only=True,
+                attacked_centers_out=phase1_centers,
+            )
+            if phase1_deployed > 0 and self.device is not None:
+                settle_sec = float(atk_cfg.get("exterior_settle_sec", 2.5))
+                if settle_sec > 0.0 and not getattr(self.device, "is_mock", False):
+                    time.sleep(settle_sec)
+                mid_loot = None
+                try:
+                    mid_screen = self.device.screenshot()
+                    if mid_screen is not None:
+                        mid_loot = self._get_resource_reader().read_enemy_loot(mid_screen)
+                except Exception as e_mid:
+                    log.debug("Error leyendo botín tras Fase 1 exterior: %s", e_mid)
+                core_min_g = int(atk_cfg.get("core_entry_min_gold", 150000))
+                core_min_e = int(atk_cfg.get("core_entry_min_elixir", 150000))
+                core_min_d = int(atk_cfg.get("core_entry_min_dark", 1500))
+                if not should_enter_core_from_loot(mid_loot, core_min_g, core_min_e, core_min_d):
+                    log.info(
+                        "💎 Botín restante bajo tras limpieza exterior (%s < %d/%d/%d). Omitiendo Fase 2 y ahorrando %d Saltos.",
+                        mid_loot, core_min_g, core_min_e, core_min_d, self._troop_inventory.get("jump", 0),
+                    )
+                    self._exterior_only_exit = True
+                    self._early_exit_reason = "exterior_clear_only"
+                    try:
+                        self._save_quota_attack_debug_image(deployed_drops_log)
+                    except Exception:
+                        pass
+                    return True
+                log.info("🔥 Botín restante supera umbral (o desconocido=%s) — entrando a Fase 2 (Núcleo con Saltos).", mid_loot is None)
+
+        # ── FASE 1 / 2: VISTA CENTRAL (Núcleo con Saltos) ─────────────────────
+        log.info("📍 --- %s: Operando en Zona Central ---", "FASE 2 (Núcleo)" if two_phase_enabled else "FASE 1")
         deployed_center, unreached = self._execute_single_zone_quota_deploy(
             zone_name="CENTRO",
             deployed_drops_log=deployed_drops_log,
             skip_spells=False,
+            exterior_only=False,
             precomputed_screen=screen_centered,
             precomputed_detections=detections,
             precomputed_green=green_hull,
             precomputed_red=red_contour,
             unreviewed_flanks=configured_flanks if enable_pan else [],
+            exclude_centers=set(phase1_centers) if phase1_centers else None,
         )
 
+        total_center_deployed = phase1_deployed + deployed_center
         forced_ns_pan = bool(
             enable_pan
-            and (deployed_center == 0 or getattr(self, "_last_red_zone_bounced", False))
+            and (total_center_deployed == 0 or getattr(self, "_last_red_zone_bounced", False))
             and self._has_useful_troops_for_flank()
         )
         if forced_ns_pan:
@@ -3722,6 +3841,8 @@ class DeploymentStrategy:
         self._goblins_currently_active = False
         self._pending_extreme_targets = []
         self._last_red_zone_bounced = False
+        self._exterior_only_exit = False
+        self._early_exit_reason = ""
         self._frozen_deploy_masks = {}
         self._combat_zones = set()
         self._in_execute_attack = True

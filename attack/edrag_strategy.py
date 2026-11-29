@@ -116,6 +116,7 @@ class EDragStrategy:
         self._last_edge_scores: dict[str, float] = {}
         self.selected_edge = self.default_edge
         self._damage_reader = None
+        self._resource_reader = None
         self._early_exit_triggered: bool = False
         self._allow_early_surrender: bool = False
         self._early_exit_reason: str = ""
@@ -148,6 +149,15 @@ class EDragStrategy:
             except Exception as e:
                 log.debug("No se pudo inicializar DamageReader en EDragStrategy: %s", e)
         return self._damage_reader
+
+    def _get_resource_reader(self):
+        if getattr(self, "_resource_reader", None) is None:
+            try:
+                from vision.resource_reader import ResourceReader
+                self._resource_reader = ResourceReader(self.vision)
+            except Exception as e:
+                log.debug("No se pudo inicializar ResourceReader en EDragStrategy: %s", e)
+        return self._resource_reader
 
     def _scale_pt(self, pt: tuple[float, float]) -> tuple[int, int]:
         sx = self.w / 2400.0
@@ -748,12 +758,18 @@ class EDragStrategy:
         Evalúa salida anticipada ágil durante el ataque E-Drag:
         1. Pantalla de fin natural ('Return Home' / 'Claim Reward') detectada.
         2. Meta de destrucción (`target_destruction_percent`) alcanzada.
-        3. Estancamiento de destrucción (`damage_stagnation_timeout_sec`) tras `min_combat_duration_before_stagnation_sec`.
+        3. Botín restante bajo + destrucción estancada >= `early_exit_stall_sec` (`low_loot_stalled`).
+        4. Estancamiento de destrucción (`damage_stagnation_timeout_sec`) tras `min_combat_duration_before_stagnation_sec`.
         """
-        cfg = SETTINGS.get("attack", {}).get("edrag_rush", {})
+        atk_cfg = SETTINGS.get("attack", {})
+        cfg = atk_cfg.get("edrag_rush", {})
         target_pct = int(cfg.get("target_destruction_percent", 70))
         stagnation_sec = float(cfg.get("damage_stagnation_timeout_sec", 5.0))
         min_combat_sec = float(cfg.get("min_combat_duration_before_stagnation_sec", 12.0))
+        low_g = int(cfg.get("early_exit_low_loot_gold", atk_cfg.get("early_exit_low_loot_gold", 50000)))
+        low_e = int(cfg.get("early_exit_low_loot_elixir", atk_cfg.get("early_exit_low_loot_elixir", 50000)))
+        low_d = int(cfg.get("early_exit_low_loot_dark", atk_cfg.get("early_exit_low_loot_dark", 500)))
+        low_stall_sec = float(cfg.get("early_exit_stall_sec", atk_cfg.get("early_exit_stall_sec", 4.0)))
 
         now = time.monotonic()
         if self._last_damage_increase_ts is None:
@@ -783,6 +799,18 @@ class EDragStrategy:
                         self._last_damage_increase_ts = now
                     if pct >= target_pct:
                         return True, f"target_reached_{pct}pct"
+
+            # 3. Cierre inteligente por botín restante bajo + destrucción estancada
+            stall_elapsed = now - self._last_damage_increase_ts
+            if stall_elapsed >= low_stall_sec:
+                try:
+                    from attack.deployment_strategy import is_loot_below_thresholds
+                    rr = self._get_resource_reader()
+                    loot = rr.read_enemy_loot(screen) if rr is not None else None
+                    if is_loot_below_thresholds(loot, low_g, low_e, low_d):
+                        return True, "low_loot_stalled"
+                except Exception:
+                    pass
 
         if elapsed_sec >= min_combat_sec and (now - self._last_damage_increase_ts) >= stagnation_sec:
             return True, f"stagnated_{self._last_damage_pct or 0}pct"

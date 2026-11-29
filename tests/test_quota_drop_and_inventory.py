@@ -941,6 +941,376 @@ class TestFlankSpellsAndHasteNearJumps(unittest.TestCase):
         self.assertIn("SUR", pan_zones)
 
 
+class TestSneakyBorderSnappingAndPanShift(unittest.TestCase):
+    """Pruebas unitarias de snapping al borde exterior, congelado limpio, fallback y traslado por paneo."""
+
+    def setUp(self):
+        self.mock_dev = MagicMock()
+        self.mock_dev.width = 2400
+        self.mock_dev.height = 1080
+        self.mock_dev.is_mock = True
+        self.mock_dev.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.mock_army = MagicMock()
+        self.mock_army.find_goblins_in_battle_bar.return_value = (420, 960)
+        self.strat = DeploymentStrategy(self.mock_dev, MagicMock(), self.mock_army)
+
+    @staticmethod
+    def _make_rect_deploy_mask(x1: int = 700, y1: int = 300, x2: int = 1700, y2: int = 700) -> np.ndarray:
+        mask = np.zeros((1080, 2400), dtype=np.uint8)
+        mask[y1:y2, x1:x2] = 1
+        return mask
+
+    @staticmethod
+    def _make_dz_mock(mask: np.ndarray | None, valid: bool = True):
+        from vision.deploy_zone_detector import DeployZoneDetector
+
+        helper = DeployZoneDetector.__new__(DeployZoneDetector)
+        helper._boundary_pts_cache = {}
+        helper._last_dist_map = None
+        helper.last_mask = mask
+
+        fake_dz = MagicMock()
+        fake_dz.is_ready.return_value = True
+        fake_dz.last_mask = mask
+        fake_dz.matches_frame.return_value = valid
+        fake_dz.has_valid_mask.return_value = valid
+        fake_dz.is_point_deployable.side_effect = lambda px, py, mask=mask, safety_margin_px=8: helper.is_point_deployable(
+            px, py, mask=mask, safety_margin_px=safety_margin_px
+        )
+        fake_dz.find_closest_deployable_point.side_effect = (
+            lambda tx, ty, margin_px=25, mask=mask, safe_bounds=(120, 140, 2280, 750): helper.find_closest_deployable_point(
+                tx, ty, margin_px=margin_px, mask=mask, safe_bounds=safe_bounds
+            )
+        )
+        return fake_dz
+
+    def test_sneaky_drop_snaps_to_outer_border_with_configurable_offset(self):
+        """El drop de un recolector periférico se ajusta al borde exterior + sneaky_border_offset_px (14-18px)."""
+        from core.config import SETTINGS
+        import attack.deployment_strategy as ds_mod
+
+        mask = self._make_rect_deploy_mask(x1=700, y1=300, x2=1700, y2=700)
+        fake_dz = self._make_dz_mock(mask, valid=True)
+        screen = np.full((1080, 2400, 3), 40, dtype=np.uint8)
+
+        for offset_val in (14, 16, 18):
+            self.strat._frozen_deploy_masks = {}
+            self.strat._combat_zones = set()
+            test_cfg = dict(SETTINGS)
+            test_cfg["attack"] = dict(SETTINGS.get("attack", {}))
+            test_cfg["attack"]["boundary_detection_mode"] = "deploy_zone_finder"
+            test_cfg["attack"]["sneaky_border_offset_px"] = offset_val
+
+            with patch.dict(ds_mod.SETTINGS, test_cfg), \
+                 patch("vision.deploy_zone_detector.get_deploy_zone_detector", return_value=fake_dz):
+                dx, dy = self.strat._get_drop_point_on_contour(
+                    (760, 500),
+                    zone_name="CENTRO",
+                    screen=screen,
+                )
+
+            # Borde oeste de mask=1 es x=700 -> drop esperado cerca de 699 - offset_val (~685..681)
+            self.assertEqual(mask[dy, dx], 0, f"Drop ({dx}, {dy}) cayó en zona roja")
+            self.assertTrue(fake_dz.is_point_deployable(dx, dy, mask=mask, safety_margin_px=min(8, offset_val // 2)))
+            dist_to_border = 700 - dx
+            self.assertGreaterEqual(dist_to_border, offset_val - 1)
+            self.assertLessEqual(dist_to_border, offset_val + 2)
+            self.assertAlmostEqual(dy, 500, delta=3)
+
+    def test_jump_entry_corridor_snaps_to_outer_border_with_offset(self):
+        """Para la entrada de un Salto, proyecta un rayo hacia afuera y ajusta al borde + margen."""
+        from attack.deployment_strategy import compute_corridor_drop_geometry
+
+        mask = self._make_rect_deploy_mask(x1=700, y1=300, x2=1700, y2=700)
+        drop_pt, stroke_pts = compute_corridor_drop_geometry(
+            center_pt=(1200.0, 500.0),
+            jump_pt=(1600, 500),
+            screen_size=(2400, 1080),
+            deploy_mask=mask,
+            border_offset_px=16.0,
+        )
+        # Borde este de mask=1 termina en x=1699 -> primer legal en 1700 + margen 16 -> ~1715
+        self.assertEqual(mask[drop_pt[1], drop_pt[0]], 0)
+        self.assertGreaterEqual(drop_pt[0], 1714)
+        self.assertLessEqual(drop_pt[0], 1718)
+        self.assertAlmostEqual(drop_pt[1], 500, delta=3)
+        for sx, sy in stroke_pts:
+            self.assertEqual(mask[sy, sx], 0, f"Endpoint de barrido {(sx, sy)} cayó en zona roja")
+
+    def test_fallback_to_geometric_when_mask_invalid_or_projection_fails(self):
+        """Si not has_valid_mask o falla la proyección, usa el fallback geométrico actual."""
+        from core.config import SETTINGS
+        import attack.deployment_strategy as ds_mod
+        from attack.deployment_strategy import compute_corridor_drop_geometry
+
+        screen = np.full((1080, 2400, 3), 40, dtype=np.uint8)
+        invalid_dz = self._make_dz_mock(self._make_rect_deploy_mask(), valid=False)
+
+        test_cfg = dict(SETTINGS)
+        test_cfg["attack"] = dict(SETTINGS.get("attack", {}))
+        test_cfg["attack"]["boundary_detection_mode"] = "deploy_zone_finder"
+        test_cfg["attack"]["sneaky_border_offset_px"] = 16
+
+        expected_fallback = compute_canonical_diamond_drop(
+            building_center=(760, 500),
+            center_pt=CANONICAL_CENTER,
+            rx_grass=CANONICAL_RX_GRASS,
+            ry_grass=CANONICAL_RY_GRASS,
+            safe_y_min=self.strat._SAFE_Y_MIN,
+            safe_y_max=int(test_cfg["attack"].get("safe_drop_y_max", self.strat._SAFE_Y_MAX)),
+            safe_x_min=self.strat._SAFE_X_MIN,
+            safe_x_max=self.strat._SAFE_X_MAX,
+        )
+
+        with patch.dict(ds_mod.SETTINGS, test_cfg), \
+             patch("vision.deploy_zone_detector.get_deploy_zone_detector", return_value=invalid_dz):
+            dx, dy = self.strat._get_drop_point_on_contour(
+                (760, 500),
+                zone_name="CENTRO",
+                screen=screen,
+            )
+
+        self.assertEqual((dx, dy), expected_fallback)
+
+        # Máscara degenerada (todo prohibido -> falla proyección en compute_corridor_drop_geometry) -> fallback geométrico
+        all_blocked = np.ones((1080, 2400), dtype=np.uint8)
+        drop_fb, _ = compute_corridor_drop_geometry(
+            center_pt=(1200.0, 500.0),
+            jump_pt=(1600, 500),
+            screen_size=(2400, 1080),
+            deploy_mask=all_blocked,
+            border_offset_px=16.0,
+        )
+        drop_geom, _ = compute_corridor_drop_geometry(
+            center_pt=(1200.0, 500.0),
+            jump_pt=(1600, 500),
+            screen_size=(2400, 1080),
+            deploy_mask=None,
+        )
+        self.assertEqual(drop_fb, drop_geom)
+
+    def test_frozen_clean_mask_not_corrupted_during_combat_or_bounce(self):
+        """La máscara limpia congelada antes de hechizos/tropas no se recalcula sobre brillos en combate."""
+        from types import SimpleNamespace
+        from core.config import SETTINGS
+        import attack.deployment_strategy as ds_mod
+
+        clean_mask = self._make_rect_deploy_mask(x1=750, y1=320, x2=1650, y2=680)
+        fake_dz = self._make_dz_mock(clean_mask, valid=True)
+        # Si alguien llamara predict_mask sobre pantalla de combate, devolvería máscara corrupta
+        corrupted_mask = np.ones((1080, 2400), dtype=np.uint8)
+        fake_dz.predict_mask.return_value = corrupted_mask
+
+        screen_clean = np.full((1080, 2400, 3), 30, dtype=np.uint8)
+        screen_warn = np.full((1080, 2400, 3), 30, dtype=np.uint8)
+        cv2.putText(
+            screen_warn,
+            "YOU CANNOT DEPLOY TROOPS ON THE RED AREA!",
+            (600, 210),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.2,
+            (25, 25, 245),
+            3,
+        )
+        self.mock_dev.is_mock = False
+        self.mock_dev.screenshot.side_effect = [screen_warn, screen_clean, screen_clean]
+        self.mock_army.read_goblin_count_in_battle_bar.side_effect = [85, 83, 83]
+
+        mock_det = MagicMock()
+        mock_det.is_ready.return_value = True
+        det_west = SimpleNamespace(
+            cls_name="collector_gold", confidence=0.95, bbox_xyxy=(780, 470, 840, 530), center=(810, 500)
+        )
+        mock_det.detect.return_value = [det_west]
+
+        red_rect = np.array([[750, 320], [1650, 320], [1650, 680], [750, 680]], dtype=np.int32)
+        green_rect = np.array([[710, 280], [1690, 280], [1690, 720], [710, 720]], dtype=np.int32)
+
+        self.strat._troop_inventory["goblins"] = 85
+        self.strat._troop_inventory["swb"] = 0
+        self.strat._troop_inventory["jump"] = 0
+        self.strat._troop_inventory["haste"] = 0
+        self.strat._frozen_deploy_masks = {}
+        self.strat._combat_zones = set()
+
+        test_cfg = dict(SETTINGS)
+        test_cfg["attack"] = dict(SETTINGS.get("attack", {}))
+        test_cfg["attack"]["boundary_detection_mode"] = "deploy_zone_finder"
+        test_cfg["attack"]["sneaky_border_offset_px"] = 16
+        test_cfg["attack"]["use_super_wall_breakers"] = False
+        test_cfg["attack"]["use_heroes"] = False
+        test_cfg["attack"]["haste_per_breach"] = 0
+
+        with patch.dict(ds_mod.SETTINGS, test_cfg), \
+             patch("vision.deploy_zone_detector.get_deploy_zone_detector", return_value=fake_dz), \
+             patch("attack.deployment_strategy.get_detector", return_value=mock_det), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch("attack.deployment_strategy.HumanBehavior.burst_tap_delay"), \
+             patch("attack.deployment_strategy.HumanBehavior.sleep_jittered"):
+            total_dep, _ = self.strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=[],
+                skip_spells=True,
+                precomputed_screen=screen_clean,
+                precomputed_detections=[det_west],
+                precomputed_green=green_rect,
+                precomputed_red=red_rect,
+            )
+
+        self.assertEqual(total_dep, 2)
+        fake_dz.predict_mask.assert_not_called()
+        self.assertIn("CENTRO", self.strat._frozen_deploy_masks)
+
+    def test_pan_frame_shift_translates_mask_and_drop_to_avoid_red_zone(self):
+        """Si tras un paneo cambia el encuadre, traslada la máscara/punto con el desplazamiento real."""
+        rng = np.random.default_rng(42)
+        world = rng.integers(30, 190, size=(1600, 3000, 3), dtype=np.uint8)
+        # Dibujar rasgos claros para correlación cruzada exacta
+        cv2.rectangle(world, (1100, 500), (1900, 1000), (45, 130, 60), -1)
+        cv2.circle(world, (1500, 750), 90, (200, 170, 50), -1)
+        cv2.rectangle(world, (1300, 640), (1420, 760), (60, 80, 200), -1)
+
+        # Vista centro recorta world[200:1280, 300:2700]
+        img_center = world[200:1280, 300:2700].copy()
+        # Vista tras paneo: cámara se desplazó +120px en X y -150px en Y (coord_center = coord_pan + (120, -150))
+        img_pan = world[50:1130, 420:2820].copy()
+
+        mask_center = self._make_rect_deploy_mask(x1=780, y1=320, x2=1620, y2=680)
+        fake_dz = self._make_dz_mock(mask_center, valid=True)
+        # En el frame paneado, fake_dz sin re-inferencia no coincide con img_pan
+        fake_dz.has_valid_mask.side_effect = lambda scr: scr is not None and np.array_equal(scr, img_center)
+        fake_dz.matches_frame.side_effect = lambda scr: scr is not None and np.array_equal(scr, img_center)
+
+        self.strat._frozen_deploy_masks = {}
+        self.strat._combat_zones = set()
+        with patch("vision.deploy_zone_detector.get_deploy_zone_detector", return_value=fake_dz):
+            self.strat._freeze_clean_deploy_mask(img_center, zone_name="CENTRO", dz=fake_dz)
+
+        # Un punto legal al borde oeste en img_center: x = 780 - 16 = 764, y = 500
+        # Al panear (shift=(120, -150)), ese mismo borde en img_pan está en x = 780 - 120 = 660, y = 320 + 150 = 470..830
+        # Si se usara (764, 500) sin trasladar, caería DENTRO de la zona roja trasladada [470:830, 660:1500]!
+        with patch("vision.deploy_zone_detector.get_deploy_zone_detector", return_value=fake_dz):
+            translated_pt, translated_mask = self.strat._translate_and_validate_drop_for_screen(
+                drop_pt=(764, 500),
+                ref_screen=img_center,
+                cur_screen=img_pan,
+                zone_name="CENTRO",
+            )
+
+        self.assertIsNotNone(translated_mask)
+        self.assertEqual(translated_pt, (644, 650))
+        self.assertEqual(translated_mask[translated_pt[1], translated_pt[0]], 0)
+        # Verificar que (764, 500) sin trasladar SÍ habría caído en zona roja del nuevo encuadre
+        self.assertEqual(translated_mask[500, 764], 1)
+
+
+class TestTwoPhaseSneakyDeployment(unittest.TestCase):
+    """(c) Verifica Duendes en 2 fases: Fase 1 exterior sin Saltos y omisión de Fase 2 si el botín restante es bajo."""
+
+    def setUp(self):
+        self.mock_dev = MagicMock()
+        self.mock_dev.width = 2400
+        self.mock_dev.height = 1080
+        self.mock_dev.is_mock = True
+        self.mock_dev.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.mock_army = MagicMock()
+        self.mock_army.find_goblins_in_battle_bar.return_value = (420, 960)
+        self.strat = DeploymentStrategy(self.mock_dev, MagicMock(), self.mock_army)
+
+    def test_skips_phase2_and_saves_jumps_when_exterior_clear_leaves_low_loot(self):
+        """Tras limpiar exterior (Fase 1), si el botín restante cae bajo umbral, NO ejecuta Fase 2 ni gasta Saltos."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        exterior_collector = Detection("collector_gold", 0.95, (720, 480, 770, 530), (745, 505))
+        core_storage = Detection("storage_dark", 0.95, (1170, 480, 1230, 540), (1200, 510))
+        green_rect = np.array([[700, 250], [1700, 250], [1700, 750], [700, 750]], dtype=np.int32)
+        red_rect = np.array([[850, 320], [1550, 320], [1550, 680], [850, 680]], dtype=np.int32)
+
+        fake_rr = MagicMock()
+        fake_rr.read_enemy_loot.return_value = {
+            "gold": 40_000,
+            "elixir": 35_000,
+            "dark_elixir": 200,
+        }
+        self.strat._resource_reader = fake_rr
+
+        fake_det = MagicMock()
+        fake_det.is_ready.return_value = True
+        fake_det.detect.return_value = [exterior_collector, core_storage]
+
+        two_phase_cfg = {
+            "attack": {
+                "two_phase_sneaky_enabled": True,
+                "exterior_settle_sec": 0.0,
+                "core_entry_min_gold": 150_000,
+                "core_entry_min_elixir": 150_000,
+                "core_entry_min_dark": 1_500,
+                "enable_camera_pan": True,
+                "enable_full_cross_pan": True,
+                "use_super_wall_breakers": False,
+                "use_heroes": False,
+                "haste_per_breach": 0,
+                "verify_red_zone_bounce": False,
+                "boundary_detection_mode": "canonical_diamond",
+            }
+        }
+
+        with patch("attack.deployment_strategy.SETTINGS", two_phase_cfg), \
+             patch("attack.deployment_strategy.get_detector", return_value=fake_det), \
+             patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
+             patch.object(self.strat, "_deploy_strategic_spells_centered") as mock_jumps, \
+             patch.object(self.strat, "_pan_flank") as mock_pan, \
+             patch("time.sleep"):
+            ok = self.strat._deploy_by_structure_quotas(
+                detections=[exterior_collector, core_storage],
+                green_hull=green_rect,
+                red_contour=red_rect,
+                screen_centered=screen,
+            )
+
+        self.assertTrue(ok)
+        self.assertTrue(self.strat._exterior_only_exit)
+        self.assertEqual(self.strat._early_exit_reason, "exterior_clear_only")
+        # No debe haber gastado saltos ni paneado a flancos de Fase 2
+        mock_jumps.assert_not_called()
+        mock_pan.assert_not_called()
+        self.assertEqual(self.strat._troop_inventory["jump"], 4)
+        # Sí desplegó duendes sobre el recolector exterior
+        self.assertLess(self.strat._troop_inventory["goblins"], 96)
+
+    def test_enters_phase2_when_mid_loot_ocr_returns_none(self):
+        """Si OCR tras Fase 1 devuelve None (botín desconocido), NO omite Fase 2 y sigue flujo normal."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        fake_rr = MagicMock()
+        fake_rr.read_enemy_loot.return_value = {"gold": None, "elixir": 10_000, "dark_elixir": 0}
+        self.strat._resource_reader = fake_rr
+
+        two_phase_cfg = {
+            "attack": {
+                "two_phase_sneaky_enabled": True,
+                "exterior_settle_sec": 0.0,
+                "core_entry_min_gold": 150_000,
+                "core_entry_min_elixir": 150_000,
+                "core_entry_min_dark": 1_500,
+                "enable_camera_pan": False,
+            }
+        }
+
+        call_flags = []
+
+        def fake_zone_exec(zone_name, deployed_drops_log, **kwargs):
+            call_flags.append((zone_name, kwargs.get("skip_spells"), kwargs.get("exterior_only")))
+            return (4, []) if kwargs.get("exterior_only") else (6, [])
+
+        with patch("attack.deployment_strategy.SETTINGS", two_phase_cfg), \
+             patch.object(self.strat, "_execute_single_zone_quota_deploy", side_effect=fake_zone_exec), \
+             patch("time.sleep"):
+            ok = self.strat._deploy_by_structure_quotas(detections=[], screen_centered=screen)
+
+        self.assertTrue(ok)
+        self.assertFalse(self.strat._exterior_only_exit)
+        self.assertEqual(call_flags, [("CENTRO", True, True), ("CENTRO", False, False)])
+
+
 if __name__ == "__main__":
     unittest.main()
 
