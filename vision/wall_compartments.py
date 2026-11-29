@@ -6,7 +6,7 @@ mediante Beam Search los puntos de salto que maximizan la reducción del costo g
 
 Fase 2 del Plan: colocación óptima de hechizos de salto (plan_saltos_optimos_antigravity.md).
 Paso 3: Integración modular con WallSegDetector (ONNX + fallback Lab), calibración física
-real (rx=76, ry=57, radius=72), filtro de densidad de muro y Beam Search.
+real (rx=85, ry=63, radius=73), filtro de densidad de muro y Beam Search.
 """
 from __future__ import annotations
 import math
@@ -34,10 +34,10 @@ DEFAULT_LOOT_WEIGHTS: dict[str, float] = {
 }
 
 # Calibración Física Real de la Huella del Salto (resolución base 2400x1080)
-# rx = 76.0, ry = 57.0 (semi-ejes isométricos), radio efectivo de fusión = 72.0 px (~2.8 casillas)
-DEFAULT_JUMP_RX: float = 76.0
-DEFAULT_JUMP_RY: float = 57.0
-DEFAULT_FUSION_RADIUS: float = 72.0
+# rx = 85.0, ry = 63.0 (semi-ejes isométricos ~88% del halo exterior real), radio efectivo = 73.0 px
+DEFAULT_JUMP_RX: float = 85.0
+DEFAULT_JUMP_RY: float = 63.0
+DEFAULT_FUSION_RADIUS: float = 73.0
 DEFAULT_MIN_WALL_PIXELS: int = 30
 DEFAULT_CORE_RADIUS: float = 42.0
 DEFAULT_BEAM_WIDTH: int = 4
@@ -616,7 +616,7 @@ def get_compartments_in_footprint(
     Soporta:
     - Huella circular: radio r (int, float o {"type": "circle", "radius": r})
     - Huella elíptica isométrica: {"type": "ellipse", "rx": rx, "ry": ry, "angle": ang} o tuple (rx, ry)
-    Calibración física por defecto: rx = 76.0, ry = 57.0, radius = 72.0 px.
+    Calibración física por defecto: rx = 85.0, ry = 63.0, radius = 73.0 px.
     """
     h, w = comp_labels.shape[:2]
     cx, cy = int(round(center[0])), int(round(center[1]))
@@ -803,7 +803,7 @@ def optimize_jumps(
     Función maestra de optimización de saltos por modelo de compartimentos.
     Implementa:
     1. WallSegDetector (U-Net con fallback transparente a raycast si el modelo no existe).
-    2. Calibración física real: rx=76.0, ry=57.0, effective_radius=72.0 px.
+    2. Calibración física real: rx=85.0, ry=63.0, effective_radius=73.0 px.
     3. Filtro de densidad de muro (is_valid_wall_centered_jump con core_radius=42 px, min_wall_pixels=30).
     4. Beam Search con anticipación (beam_width=4, min_sep_px=95.0 px) para encadenar
        saltos intermedios de ganancia 0.0 hacia el núcleo.
@@ -1135,7 +1135,9 @@ def optimize_jumps(
         candidates = candidates[:max_candidates]
 
     t_search_start = time.perf_counter()
-    loop_deadline = time_budget_sec - 0.030
+    # Respetar el presupuesto total desde t_start para no exceder time_budget_sec bajo carga de CPU
+    elapsed_before_search = t_search_start - t_start
+    loop_deadline = max(0.015, time_budget_sec - 0.030 - elapsed_before_search)
 
     # Filtrar candidatos válidos:
     # A) Filtro de densidad de muro (is_valid_wall_centered_jump con core_radius=42, min_wall_pixels=30)

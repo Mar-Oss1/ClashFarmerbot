@@ -388,12 +388,12 @@ class TestWallCompartments(unittest.TestCase):
 
     def test_physical_calibration_and_wall_density_rejection(self):
         """
-        Test 8: Calibración física real (rx=76, ry=57, radius=72) y filtro de
+        Test 8: Calibración física real (rx=85, ry=63, radius=73) y filtro de
         densidad de muro (is_valid_wall_centered_jump).
         """
-        self.assertEqual(DEFAULT_JUMP_RX, 76.0)
-        self.assertEqual(DEFAULT_JUMP_RY, 57.0)
-        self.assertEqual(DEFAULT_FUSION_RADIUS, 72.0)
+        self.assertEqual(DEFAULT_JUMP_RX, 85.0)
+        self.assertEqual(DEFAULT_JUMP_RY, 63.0)
+        self.assertEqual(DEFAULT_FUSION_RADIUS, 73.0)
         self.assertEqual(DEFAULT_CORE_RADIUS, 42.0)
         self.assertEqual(DEFAULT_MIN_WALL_PIXELS, 30)
 
