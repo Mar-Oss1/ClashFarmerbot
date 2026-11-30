@@ -924,6 +924,12 @@ class ClashStateMachine:
                 low_e = int(atk_cfg.get("early_exit_low_loot_elixir", 50000))
                 low_d = int(atk_cfg.get("early_exit_low_loot_dark", 500))
                 low_stall_sec = float(atk_cfg.get("early_exit_stall_sec", 4.0))
+                goblins_exhausted_stall_sec = float(atk_cfg.get("goblins_exhausted_stall_sec", 5.5))
+                goblins_exhausted = bool(
+                    self.deployer.are_goblins_exhausted()
+                    if hasattr(self.deployer, "are_goblins_exhausted")
+                    else getattr(self.deployer, "_troop_inventory", {}).get("goblins", 1) <= 0
+                )
 
                 early_exit = False
                 early_exit_reason_sneaky = "early_loot_exit"
@@ -932,6 +938,8 @@ class ClashStateMachine:
                 t0 = time.monotonic()
                 last_loot: tuple[int, int, int] | None = None
                 consecutive_same_loot = 0
+                last_known_total_loot: int | None = None
+                loot_drop_ts = t0
                 last_damage: int | None = None
                 last_damage_increase_time = t0
 
@@ -981,6 +989,18 @@ class ClashStateMachine:
                                     early_exit_reason_sneaky = "low_loot_stalled"
                                     break
 
+                                if last_known_total_loot is None or total_loot < last_known_total_loot:
+                                    last_known_total_loot = total_loot
+                                    loot_drop_ts = now
+                                elif goblins_exhausted and (now - loot_drop_ts) >= goblins_exhausted_stall_sec:
+                                    log.info(
+                                        "⚡ Duendes agotados y botín estancado %.1fs (>= %.1fs) — cierre anticipado (goblins_exhausted_stalled).",
+                                        now - loot_drop_ts, goblins_exhausted_stall_sec,
+                                    )
+                                    early_exit = True
+                                    early_exit_reason_sneaky = "goblins_exhausted_stalled"
+                                    break
+
                                 current_loot = (g, e, d)
                                 if elapsed >= 5.0:
                                     if last_loot is not None and current_loot == last_loot:
@@ -1012,8 +1032,8 @@ class ClashStateMachine:
 
                 if natural_end:
                     self._attack_end_reason = "natural_end"
-                elif early_exit and early_exit_reason_sneaky == "low_loot_stalled":
-                    self._attack_end_reason = "low_loot_stalled"
+                elif early_exit and early_exit_reason_sneaky in ("low_loot_stalled", "goblins_exhausted_stalled"):
+                    self._attack_end_reason = early_exit_reason_sneaky
                 elif getattr(self.deployer, "_exterior_only_exit", False):
                     self._attack_end_reason = "exterior_clear_only"
                 elif early_exit:

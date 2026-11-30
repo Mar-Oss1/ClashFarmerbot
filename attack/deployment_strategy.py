@@ -3573,10 +3573,14 @@ class DeploymentStrategy:
         """Indica si aún quedan tropas desplegables útiles (duendes) para explorar flancos."""
         return self._troop_inventory.get("goblins", 0) > 0
 
+    def are_goblins_exhausted(self) -> bool:
+        """Retorna True si el inventario de duendes llegó a 0 o el slot fue detectado agotado."""
+        return self._troop_inventory.get("goblins", 0) <= 0
+
     def _is_goblin_slot_exhausted(
         self,
         screen: np.ndarray | None,
-        sat_threshold: float = 20.0,
+        sat_threshold: float | None = None,
     ) -> bool:
         """
         Inspección ligera (sin OCR) del ROI del slot de Duendes Furtivos.
@@ -3609,8 +3613,13 @@ class DeploymentStrategy:
         if mean_v < 25.0 or std_gray < 8.0:
             return False
 
+        eff_thresh = float(
+            sat_threshold
+            if sat_threshold is not None
+            else SETTINGS.get("attack", {}).get("goblin_exhausted_sat_threshold", 26.0)
+        )
         mean_sat = float(np.mean(hsv[:, :, 1]))
-        return mean_sat < float(sat_threshold)
+        return mean_sat < eff_thresh
 
     def _deploy_by_structure_quotas(
         self,

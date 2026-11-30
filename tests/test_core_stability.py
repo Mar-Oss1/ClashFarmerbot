@@ -429,6 +429,89 @@ class TestStateMachineCoreStability(unittest.TestCase):
         self.sm.run_forever()
         self.assertEqual(self.sm._tick.call_count, 1)
 
+    def test_goblins_exhausted_stalled_triggers_early_exit_and_telemetry(self):
+        """(a) Si duendes==0 y el botín conocido no baja por >= goblins_exhausted_stall_sec, cierra con goblins_exhausted_stalled."""
+        import os
+        import tempfile
+        from core.circuit_breaker import CircuitBreaker
+        from core.telemetry import Telemetry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tel = Telemetry(db_path=os.path.join(tmpdir, "tel.db"))
+            cb = CircuitBreaker(threshold=3, fails_dir=os.path.join(tmpdir, "fails"), safe_pause_sec=0)
+            sm = ClashStateMachine(self.mock_device, self.mock_vision, telemetry=tel, circuit_breaker=cb)
+            sm.active_army_type = "sneaky_farming"
+            sm.state = BotState.WAITING_BATTLE_END
+            sm._attack_in_progress = True
+            sm._attack_start_mono = 0.0
+            sm.deployer._troop_inventory["goblins"] = 0
+            sm.finish_battle_sequence = MagicMock()
+            sm.damage_reader.read_destruction_percentage = MagicMock(return_value=45)
+            sm.reader.read_enemy_loot = MagicMock(
+                return_value={"gold": 220_000, "elixir": 210_000, "dark_elixir": 1_800}
+            )
+
+            t_clock = [0.0]
+
+            def fake_mono():
+                val = t_clock[0]
+                t_clock[0] += 3.0
+                return val
+
+            with patch("core.state_machine.save_debug_image_async"), \
+                 patch("core.state_machine.time.sleep", return_value=None), \
+                 patch("core.state_machine.time.monotonic", side_effect=fake_mono):
+                sm._tick()
+
+            sm.finish_battle_sequence.assert_called_once_with(allow_surrender=True)
+            self.assertEqual(sm._attack_end_reason, "goblins_exhausted_stalled")
+            sm._record_attack_telemetry(loot_gain={"gold": 300_000, "elixir": 300_000, "dark_elixir": 2_000})
+            attacks = tel.get_attacks()
+            self.assertEqual(len(attacks), 1)
+            self.assertEqual(attacks[0]["end_reason"], "goblins_exhausted_stalled")
+
+    def test_goblins_exhausted_does_not_abort_while_loot_drops_or_ocr_none(self):
+        """(b) No cierra anticipadamente si el botín sigue bajando (héroes saqueando) o si OCR devuelve None."""
+        import os
+        import tempfile
+        from core.circuit_breaker import CircuitBreaker
+        from core.telemetry import Telemetry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tel = Telemetry(db_path=os.path.join(tmpdir, "tel.db"))
+            cb = CircuitBreaker(threshold=3, fails_dir=os.path.join(tmpdir, "fails"), safe_pause_sec=0)
+            sm = ClashStateMachine(self.mock_device, self.mock_vision, telemetry=tel, circuit_breaker=cb)
+            sm.active_army_type = "sneaky_farming"
+            sm.state = BotState.WAITING_BATTLE_END
+            sm.deployer._troop_inventory["goblins"] = 0
+            sm.finish_battle_sequence = MagicMock()
+            sm.damage_reader.read_destruction_percentage = MagicMock(return_value=50)
+
+            # Botín bajando en cada lectura, luego OCR devuelve None -> nunca debe disparar goblins_exhausted_stalled
+            sm.reader.read_enemy_loot = MagicMock(
+                side_effect=[
+                    {"gold": 300_000, "elixir": 300_000, "dark_elixir": 2_000},
+                    {"gold": 250_000, "elixir": 280_000, "dark_elixir": 2_000},
+                    {"gold": None, "elixir": 200_000, "dark_elixir": 1_500},
+                    {"gold": 180_000, "elixir": 200_000, "dark_elixir": 1_500},
+                ]
+            )
+
+            t_clock = [0.0]
+
+            def fake_mono():
+                val = t_clock[0]
+                t_clock[0] += 3.0
+                return val
+
+            with patch("core.state_machine.save_debug_image_async"), \
+                 patch("core.state_machine.time.sleep", return_value=None), \
+                 patch("core.state_machine.time.monotonic", side_effect=fake_mono):
+                sm._tick()
+
+            self.assertNotEqual(sm._attack_end_reason, "goblins_exhausted_stalled")
+            self.assertEqual(sm._attack_end_reason, "completed")
+
 
 class TestWallCostTableCanAfford(unittest.TestCase):
     """Valida la regla oficial de Clash of Clans en can_afford() (Oro O Elixir para niveles >= 5)."""

@@ -1445,7 +1445,24 @@ class TestGoblinSlotExhaustionGuard(unittest.TestCase):
 
         self.assertEqual(deployed, 0)
         self.assertEqual(self.strat._troop_inventory["goblins"], 0)
+        self.assertTrue(self.strat.are_goblins_exhausted())
         self.mock_dev.tap.assert_not_called()
+
+    def test_goblin_exhausted_sat_threshold_configurable_default_26(self):
+        """Verifica que goblin_exhausted_sat_threshold=26.0 se lea de settings.json y detecte gris con brillo."""
+        from core.config import SETTINGS
+
+        self.assertEqual(float(SETTINGS["attack"]["goblin_exhausted_sat_threshold"]), 26.0)
+        self.assertEqual(float(SETTINGS["attack"]["goblins_exhausted_stall_sec"]), 5.5)
+
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        roi = screen[915:1005, 380:460]
+        # Tarjeta gris con ligero tinte de borde/brillo (saturación ~23 < 26.0)
+        roi[:, :] = (130, 130, 142)
+        roi[:45, :] = (85, 85, 95)
+
+        self.strat._cached_goblin_slot_pos = (420, 960)
+        self.assertTrue(self.strat._is_goblin_slot_exhausted(screen))
 
 
 if __name__ == "__main__":
