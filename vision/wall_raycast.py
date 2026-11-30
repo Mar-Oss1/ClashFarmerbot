@@ -11,7 +11,7 @@ import zlib
 import cv2
 import numpy as np
 from core.logger import get_logger
-from core.vision import save_debug_image_async
+from core.vision import build_dated_capture_path, save_debug_image_async
 
 log = get_logger("wall_raycast")
 
@@ -592,8 +592,8 @@ def draw_wall_raycast_debug(
     rays_data: list[dict],
     jump_targets: list[tuple[int, int]],
     junctions: list[dict] | None = None,
-    out_path: str = "logs/yolo/wall_raycast_debug.png",
-) -> None:
+    out_path: str | None = None,
+) -> str | None:
     """
     Genera y guarda la imagen anotada de depuración visual de raycasting de muros:
     - Segmentos de muro detectados (verde los que cruzan el rayo, azul/cian los globales)
@@ -603,9 +603,13 @@ def draw_wall_raycast_debug(
     - Círculos de Hechizo de Salto proyectados (verde translúcido)
     """
     if screen is None or screen.size == 0:
-        return
+        return None
 
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if not out_path:
+        out_path = build_dated_capture_path("wall_raycast_debug.png")
+    out_dir = os.path.dirname(out_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     canvas = screen.copy()
 
     # Dibujar segmentos globales de fondo en cian suave
@@ -664,4 +668,5 @@ def draw_wall_raycast_debug(
 
     save_debug_image_async(out_path, canvas)
     log.info("📸 Debug visual de Wall Raycast guardado en: %s", out_path)
+    return out_path
 

@@ -2,10 +2,12 @@
 core/vision.py
 Motor de visión por computadora optimizado con ROI dinámico (porcentajes) y caché RAM.
 """
+import datetime
 import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
@@ -16,6 +18,44 @@ from core.logger import get_logger
 log = get_logger("vision")
 
 _DEBUG_IMG_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="debug_img_saver")
+
+
+def get_dated_capture_dir(
+    base_dir: str | Path = os.path.join("logs", "yolo"),
+    *,
+    session_dir: str | None = None,
+    date_str: str | None = None,
+    project_root: str | Path | None = None,
+) -> Path:
+    """Devuelve y crea el subdirectorio de capturas organizado por fecha YYYY-MM-DD (y sesión opcional)."""
+    day = date_str or datetime.date.today().strftime("%Y-%m-%d")
+    base = Path(base_dir)
+    root = PROJECT_ROOT if project_root is None else project_root
+    if not base.is_absolute() and root is not None:
+        base = Path(root) / base
+    target = base / day
+    if session_dir:
+        target = target / session_dir
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def build_dated_capture_path(
+    filename: str,
+    base_dir: str | Path = os.path.join("logs", "yolo"),
+    *,
+    session_dir: str | None = None,
+    date_str: str | None = None,
+    project_root: str | Path | None = None,
+) -> str:
+    """Construye la ruta completa `<base_dir>/YYYY-MM-DD/[<session_dir>/]<filename>` asegurando el directorio."""
+    target_dir = get_dated_capture_dir(
+        base_dir,
+        session_dir=session_dir,
+        date_str=date_str,
+        project_root=project_root,
+    )
+    return str(target_dir / filename)
 
 
 def save_debug_image_async(path: str, img: np.ndarray, sync: bool = False) -> None:

@@ -4,7 +4,7 @@ from enum import Enum, auto
 
 from core.config import SETTINGS
 from core.device import Device
-from core.vision import Vision, save_debug_image_async
+from core.vision import Vision, build_dated_capture_path, get_dated_capture_dir, save_debug_image_async
 from core.ledger import Ledger
 from core.process_manager import ProcessManager
 from vision.resource_reader import ResourceReader
@@ -302,7 +302,11 @@ class ClashStateMachine:
             )
             if match_reward:
                 log.info("🎁 Botón de evento 'Claim Reward' detectado en (%d, %d). Reclamando cofre...", match_reward[1], match_reward[2])
-                save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_ret, sync=True)
+                save_debug_image_async(
+                    build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
+                    s_ret,
+                    sync=True,
+                )
                 self.device.tap(match_reward[1], match_reward[2], humanize=False)
                 time.sleep(2.0)
                 self.proc_mgr.handle_chest_reward_sequence(wait_for_chest=True)
@@ -316,13 +320,21 @@ class ClashStateMachine:
             if match_ret:
                 log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea al instante...", match_ret[1], match_ret[2])
                 self.circuit_breaker.record_success("return_home")
-                save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_ret, sync=True)
+                save_debug_image_async(
+                    build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
+                    s_ret,
+                    sync=True,
+                )
                 self.device.tap(match_ret[1], match_ret[2], humanize=False)
                 time.sleep(2.5)
                 return
 
             if (time.monotonic() - t_ret >= 3.0) and not saved_return_event and s_ret is not None:
-                save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_ret, sync=True)
+                save_debug_image_async(
+                    build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
+                    s_ret,
+                    sync=True,
+                )
                 saved_return_event = True
 
             time.sleep(0.25)
@@ -332,7 +344,11 @@ class ClashStateMachine:
         tripped = self.circuit_breaker.record_failure(
             "return_home", screen=s_final, reason="Return Home template missing post-surrender"
         )
-        save_debug_image_async(self._resolve_project_path("logs/runs/return_home_screen_event.png"), s_final, sync=True)
+        save_debug_image_async(
+            build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
+            s_final,
+            sync=True,
+        )
         cached_ret = self.ui_cache.get_pos("return_home_btn", self.device.width, self.device.height)
         log.info("🎯 Pulsando Return Home usando UI Cache en %s...", cached_ret)
         self.device.tap(cached_ret[0], cached_ret[1], humanize=False)
@@ -795,8 +811,7 @@ class ClashStateMachine:
                 target_destruction_pct = edrag_cfg.get("target_destruction_percent", 70)
 
                 cur_atk = self.ledger.attacks_completed + 1
-                runs_dir = self._resolve_project_path("logs/runs")
-                os.makedirs(runs_dir, exist_ok=True)
+                runs_dir = str(get_dated_capture_dir(self._resolve_project_path("logs/runs")))
 
                 # Si la estrategia ya activó salida anticipada (meta cumplida / fin / estancamiento durante oleadas)
                 if getattr(self.edrag_deployer, "_early_exit_triggered", False):
@@ -955,7 +970,13 @@ class ClashStateMachine:
                     elapsed = now - t0
                     if screen is not None:
                         cur_atk = self.ledger.attacks_completed + 1
-                        save_debug_image_async(self._resolve_project_path(f"logs/runs/battle_progress_atk{cur_atk}.png"), screen)
+                        save_debug_image_async(
+                            build_dated_capture_path(
+                                f"battle_progress_atk{cur_atk}.png",
+                                base_dir=self._resolve_project_path("logs/runs"),
+                            ),
+                            screen,
+                        )
                         try:
                             pct = self.damage_reader.read_destruction_percentage(screen)
                             if pct is not None and (last_damage is None or pct > last_damage):
@@ -1022,7 +1043,13 @@ class ClashStateMachine:
                 s_end = self.device.screenshot()
                 if s_end is not None:
                     cur_atk = self.ledger.attacks_completed + 1
-                    save_debug_image_async(self._resolve_project_path(f"logs/runs/battle_end_atk{cur_atk}.png"), s_end)
+                    save_debug_image_async(
+                        build_dated_capture_path(
+                            f"battle_end_atk{cur_atk}.png",
+                            base_dir=self._resolve_project_path("logs/runs"),
+                        ),
+                        s_end,
+                    )
                     if last_damage is None:
                         try:
                             last_damage = self.damage_reader.read_destruction_percentage(s_end)

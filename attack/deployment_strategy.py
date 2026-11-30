@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 from core.config import SETTINGS
 from core.device import Device
-from core.vision import Vision, save_debug_image_async
+from core.vision import Vision, build_dated_capture_path, save_debug_image_async
 from vision.army_checker import ArmyChecker, BattleBarSlots
 from vision.storage_detector import StorageDetector
 from vision.yolo_detector import Detection, get_detector
@@ -1521,11 +1521,10 @@ class DeploymentStrategy:
         return deployed_targets
 
     def _save_yolo_attack_debug(self, screen, detections: list[Detection], jump_targets: list):
-        import cv2, os, datetime
-        out_dir = os.path.join("logs", "yolo")
-        os.makedirs(out_dir, exist_ok=True)
+        import cv2, datetime
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = os.path.join(out_dir, f"attack_{ts}.png")
+        out_path = build_dated_capture_path(f"attack_{ts}.png")
+        self.last_yolo_attack_debug_path = out_path
         dbg = screen.copy()
         for d in detections:
             x1, y1, x2, y2 = d.bbox_xyxy
@@ -1543,6 +1542,7 @@ class DeploymentStrategy:
         if SETTINGS.get("debug", {}).get("save_debug_images", True):
             save_debug_image_async(out_path, dbg)
             log.info("💾 Imagen de ataque YOLO registrada en: %s", out_path)
+        return out_path
 
     def _deploy_flank_haste(self, flank: str = "sur"):
         """
@@ -1650,9 +1650,8 @@ class DeploymentStrategy:
                 )
                 cv2.putText(dbg, banner_text, (20, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
 
-                out_dir = os.path.join("logs", "yolo")
-                os.makedirs(out_dir, exist_ok=True)
-                out_path = os.path.join(out_dir, "red_boundary_detected.png")
+                out_path = build_dated_capture_path("red_boundary_detected.png")
+                self.last_red_boundary_debug_path = out_path
                 if SETTINGS.get("debug", {}).get("save_debug_images", True):
                     save_debug_image_async(out_path, dbg)
                     log.info(
@@ -2177,8 +2176,6 @@ class DeploymentStrategy:
 
             # Generar diagnóstico visual stitched_panorama.png
             try:
-                import os
-                os.makedirs("logs/yolo", exist_ok=True)
                 if screen_center is not None:
                     pano_dbg = screen_center.copy()
                     for flank, (s_dx, s_dy, p_img) in shifts.items():
@@ -2197,7 +2194,9 @@ class DeploymentStrategy:
                         egcx, egcy = ext["global_center"]
                         cv2.circle(pano_dbg, (int(np.clip(egcx, 0, w - 1)), int(np.clip(egcy, 0, h - 1))), 14, (0, 0, 255), -1)
                     if SETTINGS.get("debug", {}).get("save_debug_images", True):
-                        save_debug_image_async("logs/yolo/stitched_panorama.png", pano_dbg)
+                        pano_out_path = build_dated_capture_path("stitched_panorama.png")
+                        self.last_stitched_panorama_path = pano_out_path
+                        save_debug_image_async(pano_out_path, pano_dbg)
             except Exception as e_pano:
                 log.debug("Error generando stitched_panorama.png: %s", e_pano)
 
@@ -3031,9 +3030,6 @@ class DeploymentStrategy:
 
         # Guardar imagen de auditoría local en tiempo real para esta vista (incluso si no hay alcanzables)
         try:
-            import os
-            out_dir = os.path.join("logs", "yolo")
-            os.makedirs(out_dir, exist_ok=True)
             dbg_zone = screen.copy()
             if red_contour is not None and len(red_contour) >= 3:
                 cv2.polylines(dbg_zone, [red_contour.reshape(-1, 1, 2).astype(np.int32)], True, (0, 0, 255), 2)
@@ -3047,7 +3043,8 @@ class DeploymentStrategy:
             for ud in unreached_targets:
                 cv2.circle(dbg_zone, (int(ud.center[0]), int(ud.center[1])), 8, (0, 0, 255), 2)
                 cv2.putText(dbg_zone, f"UNREACHED: {ud.cls_name}", (int(ud.center[0]) - 30, int(ud.center[1]) - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 0, 255), 1)
-            out_zpath = os.path.join(out_dir, f"zone_{zone_name}_debug.png")
+            out_zpath = build_dated_capture_path(f"zone_{zone_name}_debug.png")
+            self.last_zone_debug_path = out_zpath
             save_debug_image_async(out_zpath, dbg_zone)
             log.info("📸 Auditoría de zona [%s] guardada en: %s", zone_name, out_zpath)
         except Exception as e_zdbg:
@@ -3945,12 +3942,12 @@ class DeploymentStrategy:
         return True
 
     def _save_quota_attack_debug_image(self, deployed_drops_log: list):
-        import cv2, os
-        out_dir = os.path.join("logs", "yolo")
-        os.makedirs(out_dir, exist_ok=True)
+        import cv2
         ts = time.strftime("%Y%m%d_%H%M%S")
-        out_path = os.path.join(out_dir, "quota_attack_debug.png")
-        out_path_ts = os.path.join(out_dir, f"quota_attack_{ts}.png")
+        out_path = build_dated_capture_path("quota_attack_debug.png")
+        out_path_ts = build_dated_capture_path(f"quota_attack_{ts}.png")
+        self.last_quota_attack_latest_path = out_path
+        self.last_quota_attack_debug_path = out_path_ts
 
         screen = self.device.screenshot() if self.device else None
         if isinstance(screen, np.ndarray) and screen.size > 0:
@@ -3983,6 +3980,7 @@ class DeploymentStrategy:
         save_debug_image_async(out_path, dbg)
         save_debug_image_async(out_path_ts, dbg)
         log.info("📸 Auditoría visual guardada en: %s y %s", out_path, out_path_ts)
+        return out_path_ts
 
     def execute_attack(self) -> bool:
         log.info("Iniciando despliegue de ataque con ritmo pausado y seguro...")

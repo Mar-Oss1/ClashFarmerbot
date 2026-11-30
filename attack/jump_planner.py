@@ -18,7 +18,7 @@ import numpy as np
 
 from core.logger import get_logger
 from core.config import SETTINGS as DEFAULT_SETTINGS
-from core.vision import save_debug_image_async
+from core.vision import build_dated_capture_path, save_debug_image_async
 from vision.hud import get_battle_hud_mask
 from vision.yolo_detector import Detection
 from vision.wall_raycast import (
@@ -782,7 +782,7 @@ def _compute_wall_raycast_jump_targets(
                 debug_rays,
                 selected_jumps,
                 junctions=junctions,
-                out_path="logs/yolo/wall_raycast_debug.png"
+                out_path=build_dated_capture_path("wall_raycast_debug.png")
             )
         except Exception as e_dbg:
             log.warning("No se pudo renderizar wall_raycast_debug.png: %s", e_dbg)
@@ -917,7 +917,7 @@ def _compute_wall_raycast_jump_targets(
             screen,
             debug_rays,
             selected_jumps,
-            out_path="logs/yolo/wall_raycast_debug.png"
+            out_path=build_dated_capture_path("wall_raycast_debug.png")
         )
     except Exception as e_dbg:
         log.warning("No se pudo renderizar wall_raycast_debug.png: %s", e_dbg)
@@ -1106,7 +1106,7 @@ def _compute_compartment_jump_targets_with_meta(
     )
 
     if res.debug_overlay is not None and save_debug:
-        save_debug_image_async("logs/yolo/compartments_debug.png", res.debug_overlay)
+        save_debug_image_async(build_dated_capture_path("compartments_debug.png"), res.debug_overlay)
 
     targets = [(int(round(x)), int(round(y))) for x, y, _ in res.jumps]
     final_cost = getattr(res, "final_cost", None)

@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from core.device import Device
-from core.vision import Vision, save_debug_image_async
+from core.vision import Vision, build_dated_capture_path, save_debug_image_async
 from humanizer.behavior import HumanBehavior
 from core.logger import get_logger
 from core.config import SETTINGS
@@ -1360,7 +1360,9 @@ class EDragStrategy:
             return False
 
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        save_debug_image_async(f"logs/yolo/edrag_attack_start_{ts}.png", screen)
+        start_dbg_path = build_dated_capture_path(f"edrag_attack_start_{ts}.png")
+        self.last_attack_start_debug_path = start_dbg_path
+        save_debug_image_async(start_dbg_path, screen)
 
         # 2. Evaluación de bordes con YOLO y generación de puntos de barrido
         self._last_detections = []
@@ -1553,7 +1555,9 @@ class EDragStrategy:
 
         s_deployed = self.device.screenshot()
         if s_deployed is not None:
-            save_debug_image_async(f"logs/yolo/edrag_attack_deployed_{ts}.png", s_deployed)
+            deployed_dbg_path = build_dated_capture_path(f"edrag_attack_deployed_{ts}.png")
+            self.last_attack_deployed_debug_path = deployed_dbg_path
+            save_debug_image_async(deployed_dbg_path, s_deployed)
 
         log.info("🚀 Despliegue E-Drag Sweep + Haste (%d círculos) + Héroes completado.", len(used_haste_history))
         return True
