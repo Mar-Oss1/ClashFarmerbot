@@ -1465,6 +1465,104 @@ class TestGoblinSlotExhaustionGuard(unittest.TestCase):
         self.assertTrue(self.strat._is_goblin_slot_exhausted(screen))
 
 
+class TestSouthRescuePan(unittest.TestCase):
+    """Verifica el paneo de rescate al Sur cuando hay 0 objetivos pendientes pero botín alto y duendes suficientes."""
+
+    def setUp(self):
+        self.mock_dev = MagicMock()
+        self.mock_dev.width = 2400
+        self.mock_dev.height = 1080
+        self.mock_dev.is_mock = True
+        self.mock_dev.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.strat = DeploymentStrategy(self.mock_dev, MagicMock(), MagicMock())
+
+    def test_south_rescue_triggers_when_no_south_targets_but_high_loot_and_goblins(self):
+        """(a) 0 objetivos iniciales en Sur + botín alto + duendes suficientes -> dispara paneo de rescate al Sur."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        fake_rr = MagicMock()
+        fake_rr.read_enemy_loot.return_value = {"gold": 250_000, "elixir": 220_000, "dark_elixir": 1_000}
+        self.strat._resource_reader = fake_rr
+
+        cfg = {
+            "attack": {
+                "enable_camera_pan": True,
+                "enable_full_cross_pan": False,
+                "min_unreached_targets_for_pan": 1,
+                "zone_attack_flanks": ["north", "south", "east", "west"],
+                "two_phase_sneaky_enabled": False,
+                "south_rescue_enabled": True,
+                "south_rescue_min_loot": 400_000,
+                "south_rescue_min_goblins": 15,
+            }
+        }
+        called_zones = []
+
+        def fake_zone_exec(zone_name, deployed_drops_log, **kwargs):
+            called_zones.append(zone_name)
+            if zone_name == "CENTRO":
+                return 8, []  # 0 objetivos pendientes en ningún flanco
+            if zone_name == "SUR":
+                deployed_drops_log.append({"zone": "SUR", "building": "storage_gold", "center": (1200, 700), "drop": (1200, 740), "quota": 6})
+                return 6, []
+            return 0, []
+
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch.object(self.strat, "_execute_single_zone_quota_deploy", side_effect=fake_zone_exec), \
+             patch.object(self.strat, "_pan_flank") as mock_pan, \
+             patch.object(self.strat, "_wait_after_pan"), \
+             patch("attack.deployment_strategy.HumanBehavior.sleep_jittered"):
+            ok = self.strat._deploy_by_structure_quotas(detections=[], screen_centered=screen)
+
+        self.assertTrue(ok)
+        self.assertEqual(called_zones, ["CENTRO", "SUR"])
+        mock_pan.assert_any_call("south")
+        mock_pan.assert_any_call("south", reverse=True)
+
+    def test_south_rescue_skipped_on_low_loot_ocr_none_or_low_goblins(self):
+        """(b) Botín bajo, OCR en None o duendes insuficientes/agotados -> NO dispara paneo de rescate."""
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        fake_rr = MagicMock()
+        self.strat._resource_reader = fake_rr
+
+        cfg = {
+            "attack": {
+                "enable_camera_pan": True,
+                "enable_full_cross_pan": False,
+                "min_unreached_targets_for_pan": 1,
+                "zone_attack_flanks": ["north", "south", "east", "west"],
+                "two_phase_sneaky_enabled": False,
+                "south_rescue_enabled": True,
+                "south_rescue_min_loot": 400_000,
+                "south_rescue_min_goblins": 15,
+            }
+        }
+
+        def _run_case(loot_val, remaining_goblins):
+            fake_rr.read_enemy_loot.return_value = loot_val
+            called = []
+
+            def fake_exec(zone_name, deployed_drops_log, **kwargs):
+                called.append(zone_name)
+                if zone_name == "CENTRO":
+                    self.strat._troop_inventory["goblins"] = remaining_goblins
+                return 8, []
+
+            with patch("attack.deployment_strategy.SETTINGS", cfg), \
+                 patch.object(self.strat, "_execute_single_zone_quota_deploy", side_effect=fake_exec), \
+                 patch.object(self.strat, "_pan_flank") as mock_pan:
+                self.strat._deploy_by_structure_quotas(detections=[], screen_centered=screen)
+            self.assertEqual(called, ["CENTRO"])
+            mock_pan.assert_not_called()
+
+        # 1. Botín bajo (< 400k)
+        _run_case({"gold": 120_000, "elixir": 150_000, "dark_elixir": 500}, 40)
+        # 2. OCR devuelve None
+        _run_case({"gold": None, "elixir": 300_000, "dark_elixir": 500}, 40)
+        # 3. Duendes insuficientes (< 15) o agotados (0)
+        _run_case({"gold": 300_000, "elixir": 300_000, "dark_elixir": 500}, 10)
+        _run_case({"gold": 300_000, "elixir": 300_000, "dark_elixir": 500}, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

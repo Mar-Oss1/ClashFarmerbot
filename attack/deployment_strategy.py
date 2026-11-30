@@ -3577,6 +3577,48 @@ class DeploymentStrategy:
         """Retorna True si el inventario de duendes llegó a 0 o el slot fue detectado agotado."""
         return self._troop_inventory.get("goblins", 0) <= 0
 
+    def _should_trigger_south_rescue(
+        self,
+        atk_cfg: dict,
+        screen: np.ndarray | None = None,
+    ) -> tuple[bool, int | None]:
+        """
+        Evalúa si corresponde activar el paneo de rescate al Sur cuando no hay objetivos
+        pendientes en Sur, pero quedan suficientes duendes y botín alto oculto tras la barra.
+        """
+        if not bool(atk_cfg.get("south_rescue_enabled", True)):
+            return False, None
+        min_goblins = int(atk_cfg.get("south_rescue_min_goblins", 15))
+        if self.are_goblins_exhausted() or self._troop_inventory.get("goblins", 0) < min_goblins:
+            return False, None
+
+        cur_screen = screen
+        if cur_screen is None and self.device is not None:
+            try:
+                cur_screen = self.device.screenshot()
+            except Exception:
+                cur_screen = None
+        if cur_screen is None:
+            return False, None
+
+        try:
+            loot = self._get_resource_reader().read_enemy_loot(cur_screen)
+        except Exception:
+            return False, None
+
+        if not isinstance(loot, dict):
+            return False, None
+        gold = loot.get("gold")
+        elixir = loot.get("elixir")
+        if gold is None or elixir is None:
+            return False, None
+
+        loot_sum = int(gold) + int(elixir)
+        min_loot = int(atk_cfg.get("south_rescue_min_loot", 400000))
+        if loot_sum >= min_loot:
+            return True, loot_sum
+        return False, None
+
     def _is_goblin_slot_exhausted(
         self,
         screen: np.ndarray | None,
@@ -3739,19 +3781,31 @@ class DeploymentStrategy:
             )
 
         should_pan = enable_pan and (enable_full_cross_pan or len(unreached) >= min_unreached or forced_ns_pan)
+        flank_buckets = jump_planner.classify_unreached_by_flank(unreached) if enable_pan else {
+            "north": [], "south": [], "east": [], "west": []
+        }
+        unreached_north = flank_buckets["north"]
+        unreached_south = flank_buckets["south"]
+        unreached_east = flank_buckets["east"]
+        unreached_west = flank_buckets["west"]
+
+        will_visit_south = bool(
+            enable_pan and (("south" in configured_flanks and (enable_full_cross_pan or bool(unreached_south))) or forced_ns_pan)
+        )
+        will_visit_east = bool(enable_pan and "east" in configured_flanks and (enable_full_cross_pan or bool(unreached_east)))
+        will_visit_west = bool(enable_pan and "west" in configured_flanks and (enable_full_cross_pan or bool(unreached_west)))
+
+        south_rescue_triggered = False
+        south_rescue_loot_sum: int | None = None
+        if enable_pan and not will_visit_south and "south" in configured_flanks:
+            south_rescue_triggered, south_rescue_loot_sum = self._should_trigger_south_rescue(
+                atk_cfg, screen=screen_centered
+            )
+            if south_rescue_triggered:
+                will_visit_south = True
+                should_pan = True
 
         if should_pan:
-            # Evaluar objetivos inalcanzables en los 4 cuadrantes
-            flank_buckets = jump_planner.classify_unreached_by_flank(unreached)
-            unreached_north = flank_buckets["north"]
-            unreached_south = flank_buckets["south"]
-            unreached_east = flank_buckets["east"]
-            unreached_west = flank_buckets["west"]
-
-            will_visit_south = ("south" in configured_flanks and (enable_full_cross_pan or bool(unreached_south))) or forced_ns_pan
-            will_visit_east = "east" in configured_flanks and (enable_full_cross_pan or bool(unreached_east))
-            will_visit_west = "west" in configured_flanks and (enable_full_cross_pan or bool(unreached_west))
-
             # ── FASE 2: FLANCO NORTE ──────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
@@ -3789,8 +3843,19 @@ class DeploymentStrategy:
             if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
             elif will_visit_south:
+                if south_rescue_triggered and not unreached_south and not forced_ns_pan:
+                    log.info(
+                        "🛟 [RESCATE SUR] 0 objetivos iniciales en Sur, botín restante=%s (>= %d) y goblins=%d (>= %d). "
+                        "Forzando paneo de rescate al Sur...",
+                        f"{south_rescue_loot_sum:,}" if south_rescue_loot_sum is not None else "?",
+                        int(atk_cfg.get("south_rescue_min_loot", 400000)),
+                        self._troop_inventory.get("goblins", 0),
+                        int(atk_cfg.get("south_rescue_min_goblins", 15)),
+                    )
                 if unreached_south:
                     desc_south = f"{len(unreached_south)} objetivos pendientes"
+                elif south_rescue_triggered:
+                    desc_south = "Paneo de Rescate al Sur"
                 elif forced_ns_pan:
                     desc_south = "Forzado por Centro Vacío"
                 else:
@@ -3798,6 +3863,7 @@ class DeploymentStrategy:
                 log.info("📍 --- FASE 3: Paneo hacia Flanco Sur (%s) ---", desc_south)
                 rem_after_south = [f for f, active in (("east", will_visit_east), ("west", will_visit_west)) if active]
                 pending_after_south = list(unreached_east) + list(unreached_west)
+                drops_before_south = len(deployed_drops_log)
                 self._pan_flank("south")
                 self._wait_after_pan(fallback_sec=0.50)
                 try:
@@ -3808,6 +3874,12 @@ class DeploymentStrategy:
                         unreviewed_flanks=rem_after_south,
                         pending_flank_targets=pending_after_south,
                     )
+                    if south_rescue_triggered:
+                        new_south_drops = len(deployed_drops_log) - drops_before_south
+                        log.info(
+                            "🛟 [RESCATE SUR] Completado: %d objetivo(s) nuevo(s) atacado(s) en el Sur.",
+                            new_south_drops,
+                        )
                 finally:
                     # Desplazamiento recíproco obligatorio para regresar al Centro exacto
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Sur al Centro...")
