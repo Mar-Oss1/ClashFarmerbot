@@ -1301,3 +1301,59 @@ def plan_flank_jump_crossings(
     Calcula los puntos de cruce de muros para vistas de flanco delegando al planificador.
     """
     return find_wall_crossings(screen, p_drop, p_target, **kwargs)
+
+
+def prioritize_jump_targets_by_accessibility(
+    classified_targets: list,
+    max_jumps: int = 4,
+    exclusion_radius_px: float = 220.0,
+    cover_radius_px: float = 180.0,
+) -> list[tuple[str, tuple[int, int]]]:
+    """
+    Prioriza puntos de Salto exclusivamente sobre objetivos Tier 1/2 que tengan
+    `first_wall_point` válido y cubran almacenes/TH o agrupen >= 2 objetivos Tier 1/2,
+    respetando el radio de exclusión entre saltos.
+    """
+    if max_jumps <= 0 or not classified_targets:
+        return []
+
+    high_value_classes = {"storage_dark", "storage_gold", "storage_elixir", "town_hall"}
+    tier12_targets = [t for t in classified_targets if getattr(t, "tier", 0) >= 1]
+    if not tier12_targets:
+        return []
+
+    scored: list[tuple[tuple[int, int, int, int], str, tuple[int, int]]] = []
+    for t in tier12_targets:
+        fwp = getattr(t, "first_wall_point", None)
+        if fwp is None:
+            continue
+        fx, fy = int(fwp[0]), int(fwp[1])
+        covered = [
+            other for other in tier12_targets
+            if math.hypot(other.center[0] - fx, other.center[1] - fy) <= cover_radius_px
+        ]
+        covered_count = max(1, len(covered))
+        has_high_value = any(getattr(other, "cls_name", "") in high_value_classes for other in covered)
+        if not has_high_value and covered_count < 2:
+            continue
+
+        is_priority_core = 1 if getattr(t, "cls_name", "") in {"storage_dark", "town_hall"} else 0
+        score = (
+            1 if has_high_value else 0,
+            covered_count,
+            int(getattr(t, "tier", 1)),
+            is_priority_core,
+        )
+        scored.append((score, f"Salto T{t.tier} {t.cls_name}", (fx, fy)))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+
+    selected: list[tuple[str, tuple[int, int]]] = []
+    for _, label, pt in scored:
+        if len(selected) >= max_jumps:
+            break
+        if any(math.hypot(pt[0] - sx, pt[1] - sy) < exclusion_radius_px for _, (sx, sy) in selected):
+            continue
+        selected.append((label, pt))
+
+    return selected

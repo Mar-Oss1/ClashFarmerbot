@@ -1,6 +1,6 @@
 """
 tools/test_tier_map.py
-Prueba visual del mapa de accesibilidad por raycast local (clashbot/accessibility.py)
+Prueba visual del mapa de accesibilidad por raycast local (vision/accessibility.py)
 sobre las 8 capturas auto_20261130_170645_0023.png .. 0030.png.
 
 Guarda en logs/tier_debug/ una imagen por aldea con:
@@ -21,7 +21,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from clashbot.accessibility import (
+from vision.accessibility import (
     TIER_0,
     TIER_1,
     TIER_2,

@@ -1,5 +1,5 @@
 """
-clashbot/accessibility.py
+vision/accessibility.py
 Mapa local de accesibilidad por Tiers (Tier 0 / Tier 1 / Tier 2) mediante raycast.
 
 Para cada detección YOLO, toma su base isométrica y traza un abanico local de 7 rayos

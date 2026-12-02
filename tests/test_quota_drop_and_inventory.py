@@ -61,7 +61,8 @@ class TestTroopInventoryLimits(unittest.TestCase):
         ]
         deployed_log = []
 
-        with patch.object(self.strat, "_ensure_super_wall_breaker_selected", return_value=True), \
+        with patch("attack.deployment_strategy.SETTINGS", {"attack": {"use_super_wall_breakers": True, "wb_per_breach": 2, "swb_max_breaches": 4, "use_heroes": False, "haste_per_breach": 0, "verify_red_zone_bounce": False}}), \
+             patch.object(self.strat, "_ensure_super_wall_breaker_selected", return_value=True), \
              patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
              patch.object(self.strat, "_ensure_spell_selected", return_value=False), \
              patch.object(self.strat, "_deploy_heroes_spearhead"):
@@ -129,7 +130,8 @@ class TestTroopInventoryLimits(unittest.TestCase):
         # Se deben haber gastado exactamente 2 hastes (hasta 2 almacenes en esta vista)
         self.assertEqual(self.strat._troop_inventory["haste"], 1)
 
-        # Simular que solo queda 1 y se piden 2
+        # Simular que solo queda 1 y se piden 2 (nuevo ataque sin hechizos previos registrados)
+        self.strat._cast_spells_log.clear()
         with patch.object(self.strat, "_ensure_spell_selected", return_value=True), \
              patch.object(self.strat, "_ensure_goblins_selected", return_value=True), \
              patch.object(self.strat, "_ensure_super_wall_breaker_selected", return_value=False):
@@ -1561,6 +1563,85 @@ class TestSouthRescuePan(unittest.TestCase):
         # 3. Duendes insuficientes (< 15) o agotados (0)
         _run_case({"gold": 300_000, "elixir": 300_000, "dark_elixir": 500}, 10)
         _run_case({"gold": 300_000, "elixir": 300_000, "dark_elixir": 500}, 0)
+
+
+class TestHeroSpearheadDeployment(unittest.TestCase):
+    def setUp(self):
+        self.mock_device = MagicMock()
+        self.mock_device.width = 2400
+        self.mock_device.height = 1080
+        self.mock_device.d = MagicMock()
+        self.mock_vision = MagicMock()
+        self.mock_army = MagicMock()
+        self.strategy = DeploymentStrategy(self.mock_device, self.mock_vision, self.mock_army)
+
+    @patch("attack.deployment_strategy.SETTINGS")
+    def test_deploy_heroes_and_trigger_abilities(self, mock_settings):
+        """Verifica que despliega los 4 héroes y toca inmediatamente sus slots para activar habilidades."""
+        mock_settings.get.side_effect = lambda k, d=None: {
+            "attack": {
+                "use_heroes": True,
+                "instant_hero_abilities": True,
+            }
+        }.get(k, d if d is not None else {})
+
+        dummy_screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        self.mock_device.screenshot.return_value = dummy_screen
+        self.strategy.army.find_all_heroes_in_battle_bar = MagicMock(return_value={
+            "king": (920, 960),
+            "queen": (1070, 970),
+            "warden": (1230, 950),
+            "champion": (1370, 950),
+        })
+
+        deployed_count = self.strategy._deploy_heroes_spearhead(1400, 500, 138, 845)
+
+        self.assertEqual(deployed_count, 4)
+        self.assertTrue(self.strategy._heroes_deployed_in_battle)
+
+        slot_taps = [call for call in self.mock_device.tap.call_args_list]
+        self.assertGreaterEqual(len(slot_taps), 8)
+
+        drop_clicks = [call for call in self.mock_device.d.click.call_args_list]
+        self.assertEqual(len(drop_clicks), 4)
+
+    @patch("attack.deployment_strategy.SETTINGS")
+    def test_heroes_deploy_only_once_per_battle(self, mock_settings):
+        """Verifica que los héroes no se vuelven a desplegar en fases subsecuentes."""
+        mock_settings.get.side_effect = lambda k, d=None: {
+            "attack": {"use_heroes": True}
+        }.get(k, d if d is not None else {})
+
+        self.strategy._heroes_deployed_in_battle = True
+        count = self.strategy._deploy_heroes_spearhead(1200, 500, 138, 845)
+        self.assertEqual(count, 0)
+
+
+class TestSuperWallBreakerSelection(unittest.TestCase):
+    def test_swb_graceful_fallback(self):
+        """Verifica que si no hay SWB en la barra, _ensure_super_wall_breaker_selected retorne False."""
+        mock_dev = MagicMock()
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        mock_dev.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+
+        strat = DeploymentStrategy(mock_dev, MagicMock(), MagicMock())
+        strat.army.find_super_wall_breaker_in_battle_bar.return_value = None
+        selected = strat._ensure_super_wall_breaker_selected(force_rescan=True)
+        self.assertFalse(selected, "Debe retornar False cuando no hay SWB")
+
+    def test_swb_selected_success(self):
+        """Verifica que si hay SWB en la barra, lo seleccione y retorne True."""
+        mock_dev = MagicMock()
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        mock_dev.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+
+        strat = DeploymentStrategy(mock_dev, MagicMock(), MagicMock())
+        strat.army.find_super_wall_breaker_in_battle_bar.return_value = (520, 930)
+        selected = strat._ensure_super_wall_breaker_selected(force_rescan=True)
+        self.assertTrue(selected, "Debe retornar True cuando detecta SWB")
+        mock_dev.tap.assert_called_with(520, 930)
 
 
 if __name__ == "__main__":

@@ -971,7 +971,9 @@ class DeploymentStrategy:
         self._swb_currently_active: bool = False
         self._pending_extreme_targets: list[dict] = []
         self._opened_breaches: set[tuple[int, int]] = set()
+        self._opened_wall_breaches: list[tuple[int, int]] = []
         self._used_jump_points: list[tuple[int, int]] = []
+        self._cast_spells_log: list[tuple[str, int, int]] = []
         self._heroes_deployed_in_battle: bool = False
         self._last_red_zone_bounced: bool = False
         self._active_zone_screen: np.ndarray | None = None
@@ -993,6 +995,97 @@ class DeploymentStrategy:
             SETTINGS.get("loot_criteria", {}).get("include_town_hall", True)
         ))
         self._reset_battle_inventory()
+
+    def _get_spell_exclusion_radius(self, spell_type: str) -> float:
+        atk_cfg = SETTINGS.get("attack", {})
+        if spell_type == "jump":
+            return float(atk_cfg.get("jump_exclusion_radius_px", 220.0))
+        if spell_type == "haste":
+            return float(atk_cfg.get("haste_exclusion_radius_px", 180.0))
+        return 180.0
+
+    def _is_spell_duplicate(
+        self,
+        spell_type: str,
+        x: int,
+        y: int,
+        exclusion_radius_px: float | None = None,
+    ) -> bool:
+        """Verifica si ya existe un hechizo del mismo tipo dentro del radio de exclusión."""
+        radius = float(
+            exclusion_radius_px
+            if exclusion_radius_px is not None
+            else self._get_spell_exclusion_radius(spell_type)
+        )
+        cast_log = getattr(self, "_cast_spells_log", [])
+        for s_type, sx, sy in cast_log:
+            if s_type == spell_type and math.hypot(x - sx, y - sy) < radius:
+                return True
+        if spell_type == "jump":
+            for jx, jy in getattr(self, "_used_jump_points", []):
+                if math.hypot(x - jx, y - jy) < radius:
+                    return True
+        return False
+
+    def _record_cast_spell(self, spell_type: str, x: int, y: int) -> None:
+        """Registra un hechizo lanzado `(tipo, x, y)` para evitar duplicados en el ataque."""
+        if not hasattr(self, "_cast_spells_log") or self._cast_spells_log is None:
+            self._cast_spells_log = []
+        self._cast_spells_log.append((spell_type, int(x), int(y)))
+
+    def _classify_zone_accessibility(
+        self,
+        screen: np.ndarray | None,
+        detections: list[Detection],
+        clean_mask: np.ndarray | None,
+        zone_name: str,
+        precomputed_wall_mask: np.ndarray | None = None,
+    ) -> tuple[Any, dict[int, Any]]:
+        """
+        Ejecuta `classify_targets()` de vision/accessibility.py sobre las detecciones de la vista.
+        Retorna `(TargetClassificationResult | None, {id(detection): ClassifiedTarget})`.
+        """
+        if not detections or not isinstance(clean_mask, np.ndarray) or clean_mask.ndim != 2:
+            return None, {}
+        try:
+            from vision.accessibility import classify_targets, no_deploy_to_deploy_mask
+
+            deploy_mask = no_deploy_to_deploy_mask(clean_mask)
+            if not np.any(deploy_mask == 0):
+                return None, {}
+
+            wall_mask = precomputed_wall_mask
+            if wall_mask is None:
+                if not isinstance(screen, np.ndarray) or screen.size == 0:
+                    return None, {}
+                from vision.wall_seg_detector import get_wall_seg_detector
+
+                seg_det = get_wall_seg_detector()
+                if seg_det is None:
+                    return None, {}
+                wall_mask = seg_det.predict_mask(
+                    screen, detections=detections, deploy_zone_mask=clean_mask
+                )
+
+            if not isinstance(wall_mask, np.ndarray) or wall_mask.shape[:2] != deploy_mask.shape[:2]:
+                return None, {}
+
+            res = classify_targets(detections, deploy_mask=deploy_mask, wall_mask=wall_mask)
+            if res.wall_mask_empty:
+                return None, {}
+
+            acc_map = {id(t.detection): t for t in res.targets}
+            log.info(
+                "🗺️ [%s] Accesibilidad raycast: T0=%d | T1=%d | T2=%d",
+                zone_name,
+                res.tier_counts.get(0, 0),
+                res.tier_counts.get(1, 0),
+                res.tier_counts.get(2, 0),
+            )
+            return res, acc_map
+        except Exception as exc:
+            log.debug("Accesibilidad raycast omitida en [%s]: %s", zone_name, exc)
+            return None, {}
 
     def _get_remaining_battle_sec(self) -> float | None:
         """Retorna el tiempo estimado restante de batalla (seg) si el cronómetro de ataque está activo."""
@@ -1302,6 +1395,8 @@ class DeploymentStrategy:
         unreached_targets: list[Detection] | None = None,
         unreviewed_flanks: list[str] | None = None,
         zone_name: str = "CENTRO",
+        accessibility_map: dict[int, Any] | None = None,
+        classified_targets: list | None = None,
     ):
         """
         Despliega estratégicamente los Hechizos de Salto con la cámara
@@ -1383,14 +1478,34 @@ class DeploymentStrategy:
                         drop_points = [compute_canonical_diamond_drop(d.center) for d in loot_targets]
 
                 if effective_jump_budget > 0:
-                    jump_targets = compute_adaptive_jump_targets_from_detections(
-                        detections,
-                        (s.shape[1], s.shape[0]),
-                        screen=s,
-                        drop_points=drop_points,
-                        max_jumps_override=effective_jump_budget,
-                    )
-                if jump_targets and detections:
+                    tier_detections = detections
+                    if accessibility_map:
+                        tier_detections = [
+                            d for d in detections
+                            if getattr(accessibility_map.get(id(d)), "tier", 0) >= 1
+                        ]
+                        if not tier_detections:
+                            log.info("🛡️ [%s] Todos los objetivos son Tier 0: prohibido lanzar Saltos.", zone_name)
+                    if classified_targets and tier_detections:
+                        jump_targets = jump_planner.prioritize_jump_targets_by_accessibility(
+                            classified_targets,
+                            max_jumps=effective_jump_budget,
+                            exclusion_radius_px=self._get_spell_exclusion_radius("jump"),
+                        )
+                    if (
+                        not jump_targets
+                        and effective_jump_budget > 0
+                        and tier_detections
+                        and not accessibility_map
+                    ):
+                        jump_targets = compute_adaptive_jump_targets_from_detections(
+                            tier_detections,
+                            (s.shape[1], s.shape[0]),
+                            screen=s,
+                            drop_points=drop_points,
+                            max_jumps_override=effective_jump_budget,
+                        )
+                if jump_targets and detections and not accessibility_map:
                     jump_targets = jump_planner.filter_and_relocate_peripheral_jumps(
                         jump_targets,
                         detections=detections,
@@ -1409,8 +1524,8 @@ class DeploymentStrategy:
         else:
             log.warning("Detector YOLO no disponible o no listo, fallback a HSV")
 
-        if not jump_targets and effective_jump_budget > 0:
-            # Fallback a HSV
+        if not jump_targets and effective_jump_budget > 0 and not accessibility_map:
+            # Fallback a HSV (solo si no hay clasificación de accesibilidad que prohibiera Saltos en Tier 0)
             quads = self.storage_detector.scan_storage_candidates(s)
             if quads["all"] and not skip_touch_verification:
                 self.storage_detector.verify_storage_interactively(quads["all"][0])
@@ -1482,6 +1597,9 @@ class DeploymentStrategy:
                     hud_mask=hud_safe,
                     settings_cfg=SETTINGS,
                 )
+                if self._is_spell_duplicate("jump", jx, jy):
+                    log.info("  ⏭️ [%s] Salto duplicado bloqueado en (%d, %d) (radio exclusión %.0f px).", zone_name, jx, jy, self._get_spell_exclusion_radius("jump"))
+                    continue
                 log.info("  🟢 Lanzando Hechizo de Salto en %s ((%d, %d))... (Remanente: %d)", name, jx, jy, self._troop_inventory.get("jump", 0) - 1)
                 if hasattr(self, "_combat_zones"):
                     self._combat_zones.add((zone_name or "CENTRO").strip().upper())
@@ -1490,6 +1608,7 @@ class DeploymentStrategy:
                 cast_count += 1
                 deployed_targets.append((jx, jy))
                 self._used_jump_points.append((jx, jy))
+                self._record_cast_spell("jump", jx, jy)
                 time.sleep(random.uniform(0.32, 0.42))
 
         # Despliegue de Hechizo de Aceleración en corredor del núcleo profundo (si está configurado)
@@ -1498,6 +1617,7 @@ class DeploymentStrategy:
             deep_core_targets = [
                 d for d in detections
                 if d.cls_name in {"storage_dark", "town_hall"}
+                and (not accessibility_map or getattr(accessibility_map.get(id(d)), "tier", 0) >= 1)
             ]
             if deep_core_targets:
                 target_core = sorted(deep_core_targets, key=lambda d: d.cls_name != "storage_dark")[0]
@@ -1507,12 +1627,13 @@ class DeploymentStrategy:
                 if dist_core >= deep_dist:
                     haste_x = int(round(drop_x + 0.50 * (target_core.center[0] - drop_x)))
                     haste_y = int(round(drop_y + 0.50 * (target_core.center[1] - drop_y)))
-                    if self._ensure_spell_selected("haste"):
+                    if not self._is_spell_duplicate("haste", haste_x, haste_y) and self._ensure_spell_selected("haste"):
                         log.info("🚀 [HASTE] Lanzando Hechizo de Aceleración en corredor hacia %s en ((%d, %d))... (Remanente: %d)", target_core.cls_name, haste_x, haste_y, self._troop_inventory.get("haste", 0) - 1)
                         if hasattr(self, "_combat_zones"):
                             self._combat_zones.add((zone_name or "CENTRO").strip().upper())
                         self.device.tap(haste_x, haste_y)
                         self._troop_inventory["haste"] -= 1
+                        self._record_cast_spell("haste", haste_x, haste_y)
                         time.sleep(random.uniform(0.28, 0.38))
 
         # Re-selección obligatoria de Duendes Furtivos tras soltar saltos y aceleración
@@ -1562,8 +1683,11 @@ class DeploymentStrategy:
                     ("Corredor Entrada Sureste", (int(0.56 * w), int(0.64 * h))),
                 ]
                 for name, pt in haste_pts:
+                    if self._is_spell_duplicate("haste", pt[0], pt[1]):
+                        continue
                     log.info("  🟣 Lanzando Aceleración en %s (%s)...", name, pt)
                     self.device.tap(*pt)
+                    self._record_cast_spell("haste", pt[0], pt[1])
                     time.sleep(0.3)
                 self._ensure_goblins_selected()
                 time.sleep(0.3)
@@ -1571,9 +1695,11 @@ class DeploymentStrategy:
             if self._ensure_spell_selected("haste"):
                 # Lanzar en corredor Norte (sobre la entrada a través del primer muro norte)
                 pt = (int(0.50 * w), int(0.40 * h))
-                log.info("  🟣 Lanzando Aceleración en Corredor Entrada Norte (%s)...", pt)
-                self.device.tap(*pt)
-                time.sleep(0.3)
+                if not self._is_spell_duplicate("haste", pt[0], pt[1]):
+                    log.info("  🟣 Lanzando Aceleración en Corredor Entrada Norte (%s)...", pt)
+                    self.device.tap(*pt)
+                    self._record_cast_spell("haste", pt[0], pt[1])
+                    time.sleep(0.3)
                 self._ensure_goblins_selected()
                 time.sleep(0.3)
 
@@ -2302,10 +2428,11 @@ class DeploymentStrategy:
 
             use_spells = SETTINGS.get("attack", {}).get("use_spells", True)
             if use_spells and c["is_dark"]:
-                if self._ensure_spell_selected("haste"):
-                    mid_haste_x = int((c["drop_pt"][0] + c["jump_pt"][0]) / 2)
-                    mid_haste_y = int((c["drop_pt"][1] + c["jump_pt"][1]) / 2)
+                mid_haste_x = int((c["drop_pt"][0] + c["jump_pt"][0]) / 2)
+                mid_haste_y = int((c["drop_pt"][1] + c["jump_pt"][1]) / 2)
+                if not self._is_spell_duplicate("haste", mid_haste_x, mid_haste_y) and self._ensure_spell_selected("haste"):
                     self.device.tap(mid_haste_x, mid_haste_y)
+                    self._record_cast_spell("haste", mid_haste_x, mid_haste_y)
                     time.sleep(0.25)
                     self._ensure_goblins_selected()
                     time.sleep(0.2)
@@ -2693,15 +2820,22 @@ class DeploymentStrategy:
         hx = int(np.clip(hx, self._SAFE_X_MIN, self._SAFE_X_MAX))
         hy = int(np.clip(hy, safe_y_min, safe_y_max))
 
+        if self._is_spell_duplicate("haste", hx, hy):
+            log.info("⏭️ [%s] Aceleración duplicada bloqueada cerca de (%d, %d).", zone_name, hx, hy)
+            return
+
         if self._ensure_spell_selected("haste"):
             jx_h = int(hx + random.randint(-3, 3))
             jy_h = int(hy + random.randint(-3, 3))
+            if self._is_spell_duplicate("haste", jx_h, jy_h):
+                return
             log.info(
                 "⚡ [%s] Lanzando Hechizo de Aceleración junto a Salto en (%d, %d)... (Remanente: %d)",
                 zone_name, jx_h, jy_h, self._troop_inventory.get("haste", 0) - 1
             )
             self.device.tap(jx_h, jy_h)
             self._troop_inventory["haste"] -= 1
+            self._record_cast_spell("haste", jx_h, jy_h)
             time.sleep(random.uniform(0.25, 0.35))
 
     def _deploy_flank_spells(
@@ -2714,6 +2848,7 @@ class DeploymentStrategy:
         safe_y_max: int,
         unreviewed_flanks: list[str] | None = None,
         pending_flank_targets: list | None = None,
+        accessibility_map: dict[int, Any] | None = None,
     ):
         """
         Lanza Hechizos de Salto adaptativos en vistas de flanco (NORTE, SUR, ESTE, OESTE)
@@ -2724,7 +2859,14 @@ class DeploymentStrategy:
         if self._troop_inventory.get("jump", 0) <= 0 or self._troop_inventory.get("goblins", 0) <= 0:
             return
 
-        storages = [item for item in reachable_targets if "storage" in item[0].cls_name or item[0].cls_name == "town_hall"]
+        if accessibility_map:
+            storages = [
+                item for item in reachable_targets
+                if getattr(accessibility_map.get(id(item[0])), "tier", 0) >= 1
+                and ("storage" in item[0].cls_name or item[0].cls_name == "town_hall")
+            ]
+        else:
+            storages = [item for item in reachable_targets if "storage" in item[0].cls_name or item[0].cls_name == "town_hall"]
         if not storages:
             return
 
@@ -2783,7 +2925,12 @@ class DeploymentStrategy:
             )
 
             # Solo lanzar salto si hay cruce interior real cerca del objetivo (o en modo offline sin captura)
-            jump_pt_raw = best_crossing
+            ct_flank = accessibility_map.get(id(target_d)) if accessibility_map else None
+            jump_pt_raw = (
+                ct_flank.first_wall_point
+                if (ct_flank is not None and getattr(ct_flank, "first_wall_point", None) is not None)
+                else best_crossing
+            )
             if jump_pt_raw is None and not (isinstance(screen, np.ndarray) and screen.size > 0) and dist_to_drop > 150.0:
                 jump_pt_raw = (
                     int(round(drop_x + 0.55 * (tx - drop_x))),
@@ -2806,8 +2953,8 @@ class DeploymentStrategy:
                     settings_cfg=SETTINGS,
                 )
 
-                # Separación mínima con otros saltos
-                if any(np.hypot(jump_x - jx, jump_y - jy) < 90.0 for jx, jy in active_jumps):
+                # Separación mínima con otros saltos y anti-duplicado global del ataque
+                if self._is_spell_duplicate("jump", int(jump_x), int(jump_y)):
                     continue
 
                 if self._ensure_spell_selected("jump"):
@@ -2826,6 +2973,8 @@ class DeploymentStrategy:
                         hud_mask=hud_safe,
                         settings_cfg=SETTINGS,
                     )
+                    if self._is_spell_duplicate("jump", jx, jy):
+                        continue
                     log.info(
                         "  🟢 [%s] Lanzando Hechizo de Salto sobre muro hacia %s en (%d, %d)... (Remanente: %d)",
                         zone_name, target_d.cls_name, jx, jy, self._troop_inventory.get("jump", 0) - 1
@@ -2836,6 +2985,7 @@ class DeploymentStrategy:
                     self._troop_inventory["jump"] -= 1
                     flank_jumps_cast += 1
                     active_jumps.append((jx, jy))
+                    self._record_cast_spell("jump", jx, jy)
                     time.sleep(random.uniform(0.32, 0.42))
 
                     # Si quedan aceleraciones, desplegar una junto al salto
@@ -2858,6 +3008,7 @@ class DeploymentStrategy:
         exterior_only: bool = False,
         exclude_centers: set[tuple[int, int]] | list[tuple[int, int]] | None = None,
         attacked_centers_out: list[tuple[int, int]] | None = None,
+        precomputed_wall_mask: np.ndarray | None = None,
     ) -> tuple[int, list]:
         """
         Ejecuta un ciclo completo y autónomo de ataque sobre el viewport actual en pantalla:
@@ -2933,19 +3084,38 @@ class DeploymentStrategy:
         has_clean_forbidden = bool(binary_clean_mask is not None and np.any(binary_clean_mask != 0))
         safe_bounds_eval = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
 
+        acc_res, acc_map = self._classify_zone_accessibility(
+            screen=screen,
+            detections=valid_dets,
+            clean_mask=clean_mask,
+            zone_name=zone_key,
+            precomputed_wall_mask=precomputed_wall_mask,
+        )
+
         prev_zone_screen = getattr(self, "_active_zone_screen", None)
         self._active_zone_screen = screen
         try:
             for d in valid_dets:
-                # Obtener el punto de drop sobre el césped verde exterior con snapping al borde exterior y orientación zonal
-                drop_x, drop_y = self._get_drop_point_on_contour(
-                    d.center,
-                    green_contour,
-                    red_contour=red_contour,
-                    extra_margin_px=45.0,
-                    zone_name=zone_name,
-                    all_detections=valid_dets,
-                )
+                ct_acc = acc_map.get(id(d)) if acc_map else None
+                if (
+                    ct_acc is not None
+                    and ct_acc.tier == 0
+                    and ct_acc.drop_point is not None
+                    and self._SAFE_X_MIN <= ct_acc.drop_point[0] <= self._SAFE_X_MAX
+                    and safe_y_min <= ct_acc.drop_point[1] <= safe_y_max
+                    and hud_mask[ct_acc.drop_point[1], ct_acc.drop_point[0]] == 0
+                ):
+                    drop_x, drop_y = int(ct_acc.drop_point[0]), int(ct_acc.drop_point[1])
+                else:
+                    # Obtener el punto de drop sobre el césped verde exterior con snapping al borde exterior y orientación zonal
+                    drop_x, drop_y = self._get_drop_point_on_contour(
+                        d.center,
+                        green_contour,
+                        red_contour=red_contour,
+                        extra_margin_px=45.0,
+                        zone_name=zone_name,
+                        all_detections=valid_dets,
+                    )
 
                 # Verificar si el punto de drop está en zona segura de toque (lejos de HUD y cartas)
                 # Y verificar que caiga en píxel desplegable de la máscara y fuera de la zona roja
@@ -3055,9 +3225,23 @@ class DeploymentStrategy:
 
         # 5. Si no se omiten hechizos, lanzar saltos según la zona (con presupuesto y reserva por flancos)
         if not skip_spells and not exterior_only:
-            storages = [d for d, _ in reachable_targets if "storage" in d.cls_name or d.cls_name == "town_hall"]
+            if acc_map:
+                storages = [
+                    d for d, _ in reachable_targets
+                    if getattr(acc_map.get(id(d)), "tier", 0) >= 1
+                    and ("storage" in d.cls_name or d.cls_name == "town_hall")
+                ]
+                has_tier12_cluster = any(
+                    getattr(acc_map.get(id(d)), "tier", 0) >= 1
+                    and getattr(acc_map.get(id(d)), "first_wall_point", None) is not None
+                    for d, _ in reachable_targets
+                )
+            else:
+                storages = [d for d, _ in reachable_targets if "storage" in d.cls_name or d.cls_name == "town_hall"]
+                has_tier12_cluster = False
+
             if zone_name == "CENTRO":
-                if self._storages_are_interior_locked(storages, green_contour):
+                if (storages and self._storages_are_interior_locked(storages, green_contour)) or (acc_map and has_tier12_cluster):
                     centro_drop_points = [drop_pt for _, drop_pt in reachable_targets]
                     self._deploy_strategic_spells_centered(
                         screen,
@@ -3066,6 +3250,8 @@ class DeploymentStrategy:
                         unreached_targets=unreached_targets,
                         unreviewed_flanks=unreviewed_flanks,
                         zone_name="CENTRO",
+                        accessibility_map=acc_map,
+                        classified_targets=(acc_res.targets if acc_res is not None else None),
                     )
             else:
                 self._deploy_flank_spells(
@@ -3077,6 +3263,7 @@ class DeploymentStrategy:
                     safe_y_max,
                     unreviewed_flanks=unreviewed_flanks,
                     pending_flank_targets=pending_flank_targets,
+                    accessibility_map=acc_map,
                 )
 
         safe_bounds = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
@@ -3153,62 +3340,113 @@ class DeploymentStrategy:
                         ):
                             reachable_targets[idx_rt] = (rt_d, j_drop)
 
-        # 5.5. Despliegue de Súper Rompemuros para detonar Capa 1 exterior
+        # 5.5. Despliegue de Súper Rompemuros para detonar Capa 1 exterior (prohibido en Tier 0)
         t_last_swb = None
-        use_swb = SETTINGS.get("attack", {}).get("use_super_wall_breakers", True) and not exterior_only
-        swb_per_entry = int(SETTINGS.get("attack", {}).get("swb_per_entry", 2))
-        swb_delay = float(SETTINGS.get("attack", {}).get("swb_sequence_delay_sec", 0.20))
-        max_swb_breaches = int(SETTINGS.get("attack", {}).get("swb_max_breaches", 4))
+        atk_cfg_z = SETTINGS.get("attack", {})
+        use_swb = atk_cfg_z.get("use_super_wall_breakers", True) and not exterior_only
+        swb_per_entry = int(atk_cfg_z.get("wb_per_breach", atk_cfg_z.get("swb_per_entry", 1)))
+        swb_delay = float(atk_cfg_z.get("swb_sequence_delay_sec", 0.20))
+        max_swb_breaches = int(atk_cfg_z.get("swb_max_breaches", 4))
+        wb_exclusion_radius = float(atk_cfg_z.get("wb_breach_exclusion_radius_px", 160.0))
 
         swb_drop_points = []
         if use_swb and self._troop_inventory.get("swb", 0) > 0 and reachable_targets:
-            seen_drops = set()
             active_jumps = getattr(self, "_used_jump_points", [])
 
             # Función para verificar si un edificio ya cuenta con cobertura de salto
             def has_jump_coverage(pt):
+                if pt is None:
+                    return False
                 for jx, jy in active_jumps:
                     if np.hypot(pt[0] - jx, pt[1] - jy) < 140.0:
                         return True
                 return False
 
-            # Prioridad 1: Objetivos de botín mayor (almacenes / TH) que NO tienen salto asignado
-            candidates_priority = [
-                (d, dx, dy) for d, (dx, dy) in reachable_targets
-                if ("storage" in d.cls_name or d.cls_name == "town_hall") and not has_jump_coverage(d.center)
-            ]
-            # Prioridad 2: Otros edificios de botín sin salto
-            candidates_secondary = [
-                (d, dx, dy) for d, (dx, dy) in reachable_targets
-                if not has_jump_coverage(d.center) and (d, dx, dy) not in candidates_priority
-            ]
-            # Prioridad 3: Resto de objetivos para abrir caminos alternos si sobran SWB
-            candidates_fallback = [
-                (d, dx, dy) for d, (dx, dy) in reachable_targets
-                if (d, dx, dy) not in candidates_priority and (d, dx, dy) not in candidates_secondary
-            ]
-
-            ordered_candidates = candidates_priority + candidates_secondary + candidates_fallback
-
-            for d, dx, dy in ordered_candidates:
-                grid_key = (dx // 100, dy // 100)
-                if grid_key not in seen_drops:
-                    seen_drops.add(grid_key)
-                    swb_drop_points.append((dx, dy, d))
+            if acc_map:
+                # Prohibición estricta en Tier 0: WB solo se despliega para Tier 1 apuntando a first_wall_point
+                tier1_items = [
+                    (d, dx, dy, acc_map[id(d)])
+                    for d, (dx, dy) in reachable_targets
+                    if id(d) in acc_map and acc_map[id(d)].tier == 1
+                    and not has_jump_coverage(d.center)
+                    and not has_jump_coverage(acc_map[id(d)].first_wall_point)
+                ]
+                tier1_items.sort(
+                    key=lambda item: (
+                        0 if ("storage" in item[0].cls_name or item[0].cls_name == "town_hall") else 1,
+                        self._QUOTA_PRIORITY.index(item[0].cls_name) if item[0].cls_name in self._QUOTA_PRIORITY else 99,
+                    )
+                )
+                zone_anchor_wb = jump_planner.get_zone_anchor_center(zone_key, (w, h), settings_cfg=SETTINGS)
+                breach_wall_history = list(getattr(self, "_opened_wall_breaches", []))
+                breach_drop_history = list(getattr(self, "_opened_breaches", set()))
+                for d, dx, dy, ct_wb in tier1_items:
+                    fwp = ct_wb.first_wall_point
+                    wb_ref = fwp if fwp is not None else (dx, dy)
+                    if fwp is not None and any(math.hypot(fwp[0] - bx, fwp[1] - by) < wb_exclusion_radius for bx, by in breach_wall_history):
+                        continue
+                    wb_dx, wb_dy = dx, dy
+                    if ct_wb.drop_point is not None and _is_legal_drop(ct_wb.drop_point[0], ct_wb.drop_point[1]):
+                        wb_dx, wb_dy = ct_wb.drop_point
+                    elif fwp is not None and clean_mask is not None:
+                        snapped_wb = snap_ray_to_deploy_mask_border(
+                            target_pt=fwp,
+                            anchor_pt=zone_anchor_wb,
+                            deploy_mask=clean_mask,
+                            offset_px=offset_px,
+                            safe_bounds=safe_bounds,
+                            hud_mask=hud_mask,
+                            all_detections=valid_dets,
+                            zone_name=zone_key,
+                        )
+                        if snapped_wb is not None and _is_legal_drop(snapped_wb[0], snapped_wb[1]):
+                            wb_dx, wb_dy = snapped_wb
+                    if any(math.hypot(wb_dx - bx, wb_dy - by) < wb_exclusion_radius for bx, by in breach_drop_history):
+                        continue
+                    breach_wall_history.append(wb_ref)
+                    breach_drop_history.append((wb_dx, wb_dy))
+                    swb_drop_points.append((wb_dx, wb_dy, d, fwp))
                     if len(swb_drop_points) >= max_swb_breaches:
                         break
+            else:
+                seen_drops = set()
+                # Prioridad 1: Objetivos de botín mayor (almacenes / TH) que NO tienen salto asignado
+                candidates_priority = [
+                    (d, dx, dy) for d, (dx, dy) in reachable_targets
+                    if ("storage" in d.cls_name or d.cls_name == "town_hall") and not has_jump_coverage(d.center)
+                ]
+                # Prioridad 2: Otros edificios de botín sin salto
+                candidates_secondary = [
+                    (d, dx, dy) for d, (dx, dy) in reachable_targets
+                    if not has_jump_coverage(d.center) and (d, dx, dy) not in candidates_priority
+                ]
+                # Prioridad 3: Resto de objetivos para abrir caminos alternos si sobran SWB
+                candidates_fallback = [
+                    (d, dx, dy) for d, (dx, dy) in reachable_targets
+                    if (d, dx, dy) not in candidates_priority and (d, dx, dy) not in candidates_secondary
+                ]
+                ordered_candidates = candidates_priority + candidates_secondary + candidates_fallback
+                for d, dx, dy in ordered_candidates:
+                    grid_key = (dx // 100, dy // 100)
+                    if grid_key not in seen_drops:
+                        seen_drops.add(grid_key)
+                        swb_drop_points.append((dx, dy, d, None))
+                        if len(swb_drop_points) >= max_swb_breaches:
+                            break
 
             if swb_drop_points and self._ensure_super_wall_breaker_selected():
                 if hasattr(self, "_combat_zones"):
                     self._combat_zones.add(zone_key)
                 swb_tap_history: list[tuple[int, int]] = []
-                for swb_dx, swb_dy, target_d in swb_drop_points:
+                for swb_dx, swb_dy, target_d, wall_pt in swb_drop_points:
                     if self._troop_inventory.get("swb", 0) <= 0:
                         break
                     count_to_deploy = min(swb_per_entry, self._troop_inventory.get("swb", 0))
                     log.info(
-                        "💣 [%s] Lanzando %d Súper Rompemuros secuenciales en (%d, %d) hacia %s... (Remanente: %d)",
-                        zone_name, count_to_deploy, swb_dx, swb_dy, target_d.cls_name, self._troop_inventory.get("swb", 0) - count_to_deploy
+                        "💣 [%s] Lanzando %d Súper Rompemuros secuenciales en (%d, %d) hacia %s%s... (Remanente: %d)",
+                        zone_name, count_to_deploy, swb_dx, swb_dy, target_d.cls_name,
+                        f" (muro={wall_pt})" if wall_pt else "",
+                        self._troop_inventory.get("swb", 0) - count_to_deploy
                     )
                     for _ in range(count_to_deploy):
                         jx, jy = HumanBehavior.enforce_min_separation(
@@ -3223,6 +3461,8 @@ class DeploymentStrategy:
                         swb_tap_history.append((jx, jy))
                         self._troop_inventory["swb"] -= 1
                         self._opened_breaches.add((swb_dx, swb_dy))
+                        if wall_pt is not None and hasattr(self, "_opened_wall_breaches"):
+                            self._opened_wall_breaches.append(wall_pt)
                         HumanBehavior.sleep_jittered(swb_delay, spread=0.15)
                     HumanBehavior.sleep_jittered(0.11, spread=0.25)
                 t_last_swb = time.monotonic()
@@ -3244,9 +3484,16 @@ class DeploymentStrategy:
         # 5.7. Despliegue táctico de Hechizos de Aceleración vinculados preferentemente a Saltos
         haste_per_breach = 0 if exterior_only else int(SETTINGS.get("attack", {}).get("haste_per_breach", 1))
         if haste_per_breach > 0 and self._troop_inventory.get("haste", 0) > 0 and reachable_targets:
-            haste_targets = [item for item in reachable_targets if "storage" in item[0].cls_name or item[0].cls_name == "town_hall"]
-            if not haste_targets:
-                haste_targets = reachable_targets[:1]
+            if acc_map:
+                haste_targets = [
+                    item for item in reachable_targets
+                    if getattr(acc_map.get(id(item[0])), "tier", 0) >= 1
+                    and ("storage" in item[0].cls_name or item[0].cls_name == "town_hall")
+                ]
+            else:
+                haste_targets = [item for item in reachable_targets if "storage" in item[0].cls_name or item[0].cls_name == "town_hall"]
+                if not haste_targets:
+                    haste_targets = reachable_targets[:1]
 
             active_jumps = getattr(self, "_used_jump_points", [])
             haste_tap_history: list[tuple[int, int]] = []
@@ -3268,7 +3515,7 @@ class DeploymentStrategy:
                     mid_hx = int(np.clip(mid_hx, self._SAFE_X_MIN, self._SAFE_X_MAX))
                     mid_hy = int(np.clip(mid_hy, safe_y_min, safe_y_max))
 
-                    if self._ensure_spell_selected("haste"):
+                    if not self._is_spell_duplicate("haste", mid_hx, mid_hy) and self._ensure_spell_selected("haste"):
                         count_haste = min(haste_per_breach, self._troop_inventory.get("haste", 0))
                         log.info(
                             "⚡ [%s] Lanzando %d Hechizo de Aceleración en corredor hacia %s en (%d, %d)... (Remanente: %d)",
@@ -3285,8 +3532,11 @@ class DeploymentStrategy:
                             self._raw_click(jx, jy)
                             haste_tap_history.append((jx, jy))
                             self._troop_inventory["haste"] -= 1
+                            self._record_cast_spell("haste", jx, jy)
                             HumanBehavior.sleep_jittered(0.12, spread=0.20)
                         HumanBehavior.sleep_jittered(0.12, spread=0.20)
+                    elif self._is_spell_duplicate("haste", mid_hx, mid_hy):
+                        continue
                     else:
                         break
 
@@ -3678,7 +3928,9 @@ class DeploymentStrategy:
         """
         deployed_drops_log = []
         self._opened_breaches.clear()
+        self._opened_wall_breaches = []
         self._used_jump_points.clear()
+        self._cast_spells_log = []
         self._heroes_deployed_in_battle = False
         self._last_red_zone_bounced = False
         self._exterior_only_exit = False
@@ -3999,6 +4251,10 @@ class DeploymentStrategy:
         self._last_yolo_ok = None
         self._last_wall_seg_ok = None
         self._reset_battle_inventory()
+        self._opened_breaches.clear()
+        self._opened_wall_breaches = []
+        self._used_jump_points.clear()
+        self._cast_spells_log = []
 
         try:
             res = self._execute_attack_body()
