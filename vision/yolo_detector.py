@@ -116,6 +116,13 @@ class YoloDetector:
                     providers=["CPUExecutionProvider"]
                 )
                 self.input_name = self.session.get_inputs()[0].name
+                in_shape = self.session.get_inputs()[0].shape
+                if len(in_shape) >= 4 and isinstance(in_shape[2], int) and in_shape[2] > 0:
+                    self.imgsz = int(in_shape[2])
+                elif len(in_shape) >= 4 and isinstance(in_shape[3], int) and in_shape[3] > 0:
+                    self.imgsz = int(in_shape[3])
+                else:
+                    self.imgsz = 640
                 out_shape = self.session.get_outputs()[0].shape
                 # En YOLOv8 ONNX: [1, 4 + nc, num_candidates] o [1, num_candidates, 4 + nc]
                 nc_dim = out_shape[1] if (len(out_shape) > 1 and out_shape[1] < out_shape[-1]) else out_shape[-1]

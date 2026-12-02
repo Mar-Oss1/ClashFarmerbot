@@ -49,6 +49,8 @@ def main():
         help="Filtrar detecciones fuera del área de juego (150 < y < 900) para evitar falsos positivos en HUD"
     )
     parser.add_argument("--no-filter-hud", dest="filter_hud", action="store_false")
+    parser.add_argument("--pattern", type=str, default=None, help="Patrón glob opcional (ej. 'auto_20261130_*.png')")
+    parser.add_argument("--only-missing", action="store_true", help="Omitir imágenes que ya tienen .txt en --out")
     args = parser.parse_args()
 
     if not os.path.exists(args.model):
@@ -66,7 +68,16 @@ def main():
         sys.exit(1)
 
     os.makedirs(args.out, exist_ok=True)
-    images = sorted(glob.glob(os.path.join(args.src, "*.png")) + glob.glob(os.path.join(args.src, "*.jpg")))
+    if args.pattern:
+        images = sorted(glob.glob(os.path.join(args.src, args.pattern)))
+    else:
+        images = sorted(glob.glob(os.path.join(args.src, "*.png")) + glob.glob(os.path.join(args.src, "*.jpg")))
+
+    if args.only_missing:
+        images = [
+            p for p in images
+            if not os.path.exists(os.path.join(args.out, f"{os.path.splitext(os.path.basename(p))[0]}.txt"))
+        ]
 
     if not images:
         log.warning("No se encontraron imágenes en: %s", args.src)

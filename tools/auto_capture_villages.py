@@ -56,9 +56,17 @@ def safe_tap(device: Device, x: int | float, y: int | float, description: str = 
 
 
 class AutoCaptureRunner:
-    def __init__(self, serial: str | None = None, output_dir: str = "datasets/coc/images/raw"):
+    def __init__(
+        self,
+        serial: str | None = None,
+        output_dir: str = "datasets/coc/images/raw",
+        skip_army_check: bool = False,
+        skip_ocr: bool = False,
+    ):
         self.serial = serial or SETTINGS.get("device", {}).get("serial", "5fba8618")
         self.output_dir = output_dir
+        self.skip_army_check = skip_army_check
+        self.skip_ocr = skip_ocr
         self.device = Device(serial=self.serial)
         self.vision = Vision(threshold=0.76)
         self.vision.preload_templates("assets")
@@ -69,6 +77,10 @@ class AutoCaptureRunner:
 
         # Templates de navegación
         self.tpl_attack = "assets/buttons/attack_btn.png"
+        self.tpl_attack_btns = [
+            "assets/buttons/attack_btn.png",
+            "assets/buttons/attack_btn_event.png",
+        ]
         self.tpl_find_match = "assets/buttons/find_match_btn.png"
         self.tpl_attack_confirms = [
             "assets/buttons/attack_btn_confirm.png",
@@ -101,7 +113,7 @@ class AutoCaptureRunner:
         screen = self.device.screenshot()
 
         # Si ya estamos en la aldea principal
-        if self.vision.find_template(screen, self.tpl_attack, threshold=0.74, zona="ESQUINA_INF_IZQ"):
+        if self.vision.find_any(screen, self.tpl_attack_btns, threshold=0.74, zona="ESQUINA_INF_IZQ"):
             log.info("🏰 Ya nos encontramos en la aldea principal.")
             self.in_battle = False
             return True
@@ -164,7 +176,7 @@ class AutoCaptureRunner:
                 time.sleep(3.0)
                 return True
             # Si ya se cargó la aldea principal (botón Attack visible)
-            if self.vision.find_template(s, self.tpl_attack, threshold=0.74, zona="ESQUINA_INF_IZQ"):
+            if self.vision.find_any(s, self.tpl_attack_btns, threshold=0.74, zona="ESQUINA_INF_IZQ"):
                 log.info("🏰 Aldea principal confirmada tras salir de búsqueda.")
                 self.in_battle = False
                 return True
@@ -231,15 +243,16 @@ class AutoCaptureRunner:
                 log.error("Fallo ensure_game_ready antes de buscar rivales.")
                 return False
 
-            if not self.verify_army_ready(timeout_sec=30):
+            if not self.skip_army_check and not self.verify_army_ready(timeout_sec=30):
                 log.error("Ejército no disponible para iniciar búsqueda.")
                 return False
 
             screen = self.device.screenshot()
-            attack_pos = self.vision.find_template(screen, self.tpl_attack, threshold=0.74, zona="ESQUINA_INF_IZQ")
-            if not attack_pos:
+            match_attack = self.vision.find_any(screen, self.tpl_attack_btns, threshold=0.74, zona="ESQUINA_INF_IZQ")
+            if not match_attack:
                 log.error("Botón Attack no detectado en aldea principal.")
                 return False
+            attack_pos = (match_attack[1], match_attack[2])
 
             HumanBehavior.reaction_delay()
             safe_tap(self.device, *attack_pos, description="attack_btn")
@@ -304,12 +317,13 @@ class AutoCaptureRunner:
         cv2.imwrite(path_png, cap_screen)
         log.info("💾 Imagen [%04d] guardada: %s (%dx%d)", idx, path_png, cap_screen.shape[1], cap_screen.shape[0])
 
-        # 3. Lectura de metadata de botín
+        # 3. Lectura de metadata de botín (opcional)
         loot_info = {}
-        try:
-            loot_info = self.reader.read_enemy_loot(cap_screen)
-        except Exception as e:
-            log.warning("No se pudo parsear botín de la captura: %s", e)
+        if not self.skip_ocr:
+            try:
+                loot_info = self.reader.read_enemy_loot(cap_screen)
+            except Exception as e:
+                log.warning("No se pudo parsear botín de la captura: %s", e)
 
         meta = {
             "timestamp": datetime.datetime.now().isoformat(),
@@ -426,6 +440,8 @@ def main():
     parser.add_argument("--max-fails", type=int, default=3, help="Máximo de fallos consecutivos antes de abortar")
     parser.add_argument("--dry-run", action="store_true", help="Imprime plan y sale sin conectar ni tocar el dispositivo")
     parser.add_argument("--resume", action="store_true", help="Continúa desde el conteo de capturas ya existentes")
+    parser.add_argument("--skip-army-check", action="store_true", help="Omite la validación de ejército listo antes de buscar")
+    parser.add_argument("--skip-ocr", action="store_true", help="Omite la lectura OCR de botín para acelerar la captura")
     args = parser.parse_args()
 
     print_banner(args.count)
@@ -463,7 +479,12 @@ def main():
         log.critical("No se detectó el dispositivo ADB '%s'. Conecta el dispositivo o verifica 'adb devices'.", target_serial)
         sys.exit(1)
 
-    runner = AutoCaptureRunner(serial=target_serial, output_dir=args.output)
+    runner = AutoCaptureRunner(
+        serial=target_serial,
+        output_dir=args.output,
+        skip_army_check=args.skip_army_check,
+        skip_ocr=args.skip_ocr,
+    )
     if not runner.device.connect():
         log.critical("No se pudo establecer conexión ADB con el dispositivo %s.", target_serial)
         sys.exit(1)

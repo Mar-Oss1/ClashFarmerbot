@@ -39,3 +39,7 @@ muros_only.md
 
 # Bundle temporal para entrenamiento en Google Colab
 colab_bundle/
+colab_bundle_yolo/*.zip
+logs/tier_debug/
+models/*_backup.onnx
+logs/telemetry.db

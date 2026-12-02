@@ -4,6 +4,7 @@ Visor interactivo con OpenCV para revisar, corregir y complementar
 las anotaciones YOLO generadas por prelabel_hsv.py o anotaciones manuales.
 """
 import argparse
+import fnmatch
 import os
 import sys
 from pathlib import Path
@@ -64,6 +65,17 @@ def mouse_callback(event, x, y, flags, param):
                     "x1": x1, "y1": y1, "x2": x2, "y2": y2
                 })
                 g_dirty = True
+
+    elif event == cv2.EVENT_RBUTTONDOWN:
+        hits = [
+            (i, (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
+            for i, b in enumerate(g_current_boxes)
+            if b["x1"] <= x <= b["x2"] and b["y1"] <= y <= b["y2"]
+        ]
+        if hits:
+            target_idx = min(hits, key=lambda item: item[1])[0]
+            g_current_boxes.pop(target_idx)
+            g_dirty = True
 
 
 def load_yolo_labels(label_file: Path, img_w: int, img_h: int) -> list[dict]:
@@ -185,17 +197,25 @@ def main():
     parser = argparse.ArgumentParser(description="Revisor y anotador interactivo de prelabels YOLO")
     parser.add_argument("--images", type=str, default="datasets/coc/images/raw", help="Directorio con imágenes crudas")
     parser.add_argument("--labels", type=str, default="datasets/coc/labels/raw", help="Directorio con archivos .txt YOLO")
+    parser.add_argument("--prelabels", type=str, default="datasets/coc/labels_pre", help="Directorio fallback de pre-etiquetas .txt")
+    parser.add_argument("--pattern", type=str, default=None, help="Patrón glob opcional para filtrar imágenes (ej. 'auto_20261130_*.png')")
     args = parser.parse_args()
 
     images_dir = Path(args.images)
     labels_dir = Path(args.labels)
+    prelabels_dir = Path(args.prelabels)
 
     if not images_dir.exists():
         print(f"Error: El directorio de imágenes no existe: {images_dir}")
         sys.exit(1)
 
     valid_extensions = {".png", ".jpg", ".jpeg", ".bmp"}
-    img_files = sorted([f for f in images_dir.iterdir() if f.is_file() and f.suffix.lower() in valid_extensions])
+    img_files = sorted([
+        f for f in images_dir.iterdir()
+        if f.is_file()
+        and f.suffix.lower() in valid_extensions
+        and (not args.pattern or fnmatch.fnmatch(f.name, args.pattern))
+    ])
 
     if not img_files:
         print(f"No se encontraron imágenes en: {images_dir}")
@@ -218,7 +238,8 @@ def main():
         sys.exit(1)
 
     h, w = current_img.shape[:2]
-    g_current_boxes = load_yolo_labels(current_label_file, w, h)
+    load_label_file = current_label_file if current_label_file.exists() else (prelabels_dir / f"{current_img_file.stem}.txt")
+    g_current_boxes = load_yolo_labels(load_label_file, w, h)
     g_dirty = False
 
     while True:
@@ -272,7 +293,8 @@ def main():
                 current_label_file = labels_dir / f"{current_img_file.stem}.txt"
                 current_img = cv2.imread(str(current_img_file))
                 h, w = current_img.shape[:2]
-                g_current_boxes = load_yolo_labels(current_label_file, w, h)
+                load_label_file = current_label_file if current_label_file.exists() else (prelabels_dir / f"{current_img_file.stem}.txt")
+                g_current_boxes = load_yolo_labels(load_label_file, w, h)
 
         elif key == ord('n'):
             # Siguiente (guarda si está modificado)
@@ -285,7 +307,8 @@ def main():
                 current_label_file = labels_dir / f"{current_img_file.stem}.txt"
                 current_img = cv2.imread(str(current_img_file))
                 h, w = current_img.shape[:2]
-                g_current_boxes = load_yolo_labels(current_label_file, w, h)
+                load_label_file = current_label_file if current_label_file.exists() else (prelabels_dir / f"{current_img_file.stem}.txt")
+                g_current_boxes = load_yolo_labels(load_label_file, w, h)
 
         elif key == ord('p'):
             # Anterior
@@ -298,7 +321,8 @@ def main():
                 current_label_file = labels_dir / f"{current_img_file.stem}.txt"
                 current_img = cv2.imread(str(current_img_file))
                 h, w = current_img.shape[:2]
-                g_current_boxes = load_yolo_labels(current_label_file, w, h)
+                load_label_file = current_label_file if current_label_file.exists() else (prelabels_dir / f"{current_img_file.stem}.txt")
+                g_current_boxes = load_yolo_labels(load_label_file, w, h)
 
     cv2.destroyAllWindows()
 
