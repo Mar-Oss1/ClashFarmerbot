@@ -10,7 +10,7 @@
   },
   "loot_criteria": {
     "target_resource": "all",
-    "include_town_hall": true,
+    "include_town_hall": false,
     "min_gold": 800000,
     "min_elixir": 800000,
     "min_dark_elixir": 7000,
@@ -49,7 +49,7 @@
   },
   "attack": {
     "target_resource": "all",
-    "include_town_hall": true,
+    "include_town_hall": false,
     "attack_strategy": "sneaky_farming",
     "army_inventory": {
       "goblins": 96,
@@ -121,6 +121,8 @@
     "core_entry_min_elixir": 150000,
     "core_entry_min_dark": 1500,
     "goblins_exhausted_stall_sec": 5.5,
+    "enable_dloot_exit": true,
+    "min_loot_rate_6s": 35000,
     "goblin_exhausted_sat_threshold": 26.0,
     "south_rescue_enabled": true,
     "south_rescue_min_loot": 400000,

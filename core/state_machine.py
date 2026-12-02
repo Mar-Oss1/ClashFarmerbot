@@ -940,6 +940,8 @@ class ClashStateMachine:
                 low_d = int(atk_cfg.get("early_exit_low_loot_dark", 500))
                 low_stall_sec = float(atk_cfg.get("early_exit_stall_sec", 4.0))
                 goblins_exhausted_stall_sec = float(atk_cfg.get("goblins_exhausted_stall_sec", 5.5))
+                enable_dloot_exit = bool(atk_cfg.get("enable_dloot_exit", False))
+                min_loot_rate_6s = int(atk_cfg.get("min_loot_rate_6s", 35000))
                 goblins_exhausted = bool(
                     self.deployer.are_goblins_exhausted()
                     if hasattr(self.deployer, "are_goblins_exhausted")
@@ -955,6 +957,7 @@ class ClashStateMachine:
                 consecutive_same_loot = 0
                 last_known_total_loot: int | None = None
                 loot_drop_ts = t0
+                loot_ge_window: list[tuple[float, int]] = []
                 last_damage: int | None = None
                 last_damage_increase_time = t0
 
@@ -1021,6 +1024,23 @@ class ClashStateMachine:
                                     early_exit = True
                                     early_exit_reason_sneaky = "goblins_exhausted_stalled"
                                     break
+
+                                if enable_dloot_exit:
+                                    combined_ge = g + e
+                                    loot_ge_window.append((now, combined_ge))
+                                    while len(loot_ge_window) > 1 and (now - loot_ge_window[1][0]) >= 6.0:
+                                        loot_ge_window.pop(0)
+                                    if elapsed >= 15.0 and (now - loot_ge_window[0][0]) >= 5.5:
+                                        delta_loot = loot_ge_window[0][1] - combined_ge
+                                        if delta_loot < min_loot_rate_6s:
+                                            time_saved = max(0.0, float(wait_sec) - elapsed)
+                                            log.info(
+                                                "⚡ Rendimiento marginal bajo (dLoot/6s=%d < %d) tras %.1fs — rendición anticipada (low_loot_rate_exit), tiempo ahorrado: %.1fs.",
+                                                delta_loot, min_loot_rate_6s, elapsed, time_saved,
+                                            )
+                                            early_exit = True
+                                            early_exit_reason_sneaky = "low_loot_rate_exit"
+                                            break
 
                                 current_loot = (g, e, d)
                                 if elapsed >= 5.0:
