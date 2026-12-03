@@ -1308,39 +1308,54 @@ def prioritize_jump_targets_by_accessibility(
     max_jumps: int = 4,
     exclusion_radius_px: float = 220.0,
     cover_radius_px: float = 180.0,
+    max_storage_dist_px: float = 260.0,
+    outer_border_dist_px: float = 130.0,
 ) -> list[tuple[str, tuple[int, int]]]:
     """
-    Prioriza puntos de Salto exclusivamente sobre objetivos Tier 1/2 que tengan
-    `first_wall_point` válido y cubran almacenes/TH o agrupen >= 2 objetivos Tier 1/2,
-    respetando el radio de exclusión entre saltos.
+    Prioriza puntos de Salto exclusivamente sobre `first_wall_point` de objetivos Tier 1/2
+    con validación estricta de puenteo real:
+      1. Requiere `drop_point` válido conectado sin muros previos (`tier in (1, 2)`).
+      2. Requiere al menos un almacén/TH a <= `max_storage_dist_px` (260 px) detrás del muro.
+      3. Si `tier == 1` y `dist(drop_point, base) <= 130 px`, reserva el Salto solo si cubre
+         >= 2 almacenes/TH (de lo contrario se prioriza 1 Rompemuros).
     """
     if max_jumps <= 0 or not classified_targets:
         return []
 
     high_value_classes = {"storage_dark", "storage_gold", "storage_elixir", "town_hall"}
-    tier12_targets = [t for t in classified_targets if getattr(t, "tier", 0) >= 1]
+    tier12_targets = [t for t in classified_targets if getattr(t, "tier", 0) in (1, 2)]
     if not tier12_targets:
         return []
 
     scored: list[tuple[tuple[int, int, int, int], str, tuple[int, int]]] = []
     for t in tier12_targets:
         fwp = getattr(t, "first_wall_point", None)
-        if fwp is None:
+        drop_pt = getattr(t, "drop_point", None)
+        if fwp is None or drop_pt is None:
             continue
         fx, fy = int(fwp[0]), int(fwp[1])
-        covered = [
+
+        high_value_behind = [
             other for other in tier12_targets
-            if math.hypot(other.center[0] - fx, other.center[1] - fy) <= cover_radius_px
+            if getattr(other, "cls_name", "") in high_value_classes
+            and math.hypot(other.center[0] - fx, other.center[1] - fy) <= max_storage_dist_px
         ]
-        covered_count = max(1, len(covered))
-        has_high_value = any(getattr(other, "cls_name", "") in high_value_classes for other in covered)
-        if not has_high_value and covered_count < 2:
+        if not high_value_behind:
             continue
 
+        base_pt = getattr(t, "base_point", None) or getattr(t, "center", (fx, fy))
+        dist_drop_base = math.hypot(drop_pt[0] - base_pt[0], drop_pt[1] - base_pt[1])
+        if getattr(t, "tier", 0) == 1 and dist_drop_base <= outer_border_dist_px and len(high_value_behind) < 2:
+            continue
+
+        covered_count = len([
+            other for other in tier12_targets
+            if math.hypot(other.center[0] - fx, other.center[1] - fy) <= cover_radius_px
+        ])
         is_priority_core = 1 if getattr(t, "cls_name", "") in {"storage_dark", "town_hall"} else 0
         score = (
-            1 if has_high_value else 0,
-            covered_count,
+            len(high_value_behind),
+            max(1, covered_count),
             int(getattr(t, "tier", 1)),
             is_priority_core,
         )

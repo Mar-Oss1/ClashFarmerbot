@@ -2,6 +2,7 @@
 tests/test_army_checker.py
 Pruebas unitarias para la detección de tropas y Súper Rompemuros en la barra inferior.
 """
+import os
 import unittest
 import numpy as np
 import cv2
@@ -262,6 +263,61 @@ class TestArmyChecker(unittest.TestCase):
         slots = self.checker.scan_battle_bar(frame)
         self.assertIsNotNone(slots.goblin)
         self.assertEqual(slots.goblin_count, 85)
+
+
+class TestHeroesAndHasteDetection(unittest.TestCase):
+    def setUp(self):
+        self.vision = Vision()
+        self.checker = ArmyChecker(self.vision)
+        self.frame_path = os.path.join("logs", "frame_25s.png")
+
+    def test_heroes_templates_exist(self):
+        """Verifica que existen los archivos de plantilla de todos los héroes."""
+        self.assertTrue(os.path.exists("assets/buttons/hero_king_slot.png"))
+        self.assertTrue(os.path.exists("assets/buttons/hero_queen_slot.png"))
+        self.assertTrue(os.path.exists("assets/buttons/hero_warden_slot.png"))
+        self.assertTrue(os.path.exists("assets/buttons/hero_champion_slot.png"))
+        self.assertTrue(os.path.exists("assets/buttons/hero_minion_prince_slot.png"))
+        self.assertTrue(os.path.exists("assets/buttons/hero_duke_dragon_slot.png"))
+
+    def test_haste_template_exists(self):
+        """Verifica que existe la plantilla del hechizo de aceleración."""
+        self.assertTrue(os.path.exists("assets/buttons/spell_haste.png"))
+
+    def test_detect_all_heroes_on_battle_frame(self):
+        """Verifica que los héroes se detectan con precisión en los frames de batalla."""
+        if not os.path.exists(self.frame_path):
+            self.skipTest(f"Frame no encontrado: {self.frame_path}")
+
+        img = cv2.imread(self.frame_path)
+        heroes = self.checker.find_all_heroes_in_battle_bar(img)
+        self.assertIn("king", heroes)
+        self.assertIn("queen", heroes)
+        self.assertIn("warden", heroes)
+
+        edrag_frame = os.path.join("logs", "yolo", "edrag_attack_start_20261111_184514.png")
+        if os.path.exists(edrag_frame):
+            e_img = cv2.imread(edrag_frame)
+            e_heroes = self.checker.find_all_heroes_in_battle_bar(e_img)
+            self.assertIn("champion", e_heroes)
+            self.assertIn("minion_prince", e_heroes)
+            self.assertIn("warden", e_heroes)
+            self.assertTrue("duke_dragon" in e_heroes or "king" in e_heroes)
+
+        for h_name, pos in heroes.items():
+            self.assertGreater(pos[1], 800, f"Posición Y de {h_name} debe estar en la barra")
+            self.assertGreater(pos[0], 500, f"Posición X de {h_name} debe estar en la barra")
+
+    def test_detect_haste_spell_on_battle_frame(self):
+        """Verifica que el hechizo de aceleración se detecta en el frame de batalla."""
+        if not os.path.exists(self.frame_path):
+            self.skipTest(f"Frame no encontrado: {self.frame_path}")
+
+        img = cv2.imread(self.frame_path)
+        haste_pos = self.checker.find_haste_spell_in_battle_bar(img)
+        self.assertIsNotNone(haste_pos)
+        self.assertGreater(haste_pos[1], 800)
+        self.assertGreater(haste_pos[0], 1400)
 
 
 if __name__ == "__main__":

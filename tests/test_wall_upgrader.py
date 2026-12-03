@@ -1121,3 +1121,50 @@ class TestComparisonAndSortingSystem(unittest.TestCase):
             second_call_res = mock_upgrade.call_args_list[1][1]["resource_type"]
             self.assertEqual(first_call_res, "gold", "Oro debe ejecutarse primero por ser mayor")
             self.assertEqual(second_call_res, "elixir")
+
+    def test_require_both_flag(self):
+        """require_both=True permite forzar validación estricta de ambos recursos si fuera necesario."""
+        self.assertFalse(can_afford(19, 10_000_000, 0, require_both=True))
+        self.assertTrue(can_afford(19, 10_000_000, 10_000_000, require_both=True))
+
+    def test_wall_upgrade_strategy_delegates_require_both(self):
+        """WallUpgradeStrategy.can_afford acepta y propaga require_both correctamente."""
+        strat = WallUpgradeStrategy()
+        self.assertFalse(strat.can_afford(19, 10_000_000, 0, require_both=True))
+        self.assertTrue(strat.can_afford(19, 10_000_000, 10_000_000, require_both=True))
+        self.assertTrue(strat.can_afford(19, 10_000_000, 0, require_both=False))
+
+
+class TestWallUpgraderSequenceAndNoWalls(unittest.TestCase):
+    """Valida upgrade_walls_sequence y comportamiento ante ausencia de muros pendientes."""
+
+    def test_upgrade_walls_sequence_double_run(self):
+        """Verifica la ejecución secuencial doble de elixir y luego oro."""
+        mock_dev = MagicMock()
+        mock_vis = MagicMock()
+        upgrader = WallUpgrader(mock_dev, mock_vis)
+
+        expected_pass_limit = upgrader.resolve_max_walls_per_pass()
+        with patch.object(upgrader, "upgrade_wall", side_effect=[True, True]) as mock_upg:
+            results = upgrader.upgrade_walls_sequence(["elixir", "gold"])
+
+        self.assertEqual(results, {"elixir": True, "gold": True})
+        self.assertEqual(mock_upg.call_count, 2)
+        mock_upg.assert_any_call(resource_type="elixir", max_walls=expected_pass_limit, source_level=None, target_level=None)
+        mock_upg.assert_any_call(resource_type="gold", max_walls=expected_pass_limit, source_level=None, target_level=None)
+
+    def test_no_walls_pending_logs_and_returns_false_safely(self):
+        """Verifica que si no hay muros pendientes, se cierre el menú y retorne False sin error."""
+        mock_dev = MagicMock()
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        mock_vis = MagicMock()
+        mock_vis.find_template.side_effect = [(2300, 950), None, None]
+        upgrader = WallUpgrader(mock_dev, mock_vis)
+
+        with patch.object(upgrader, "_apply_filter"):
+            with patch.object(upgrader, "_find_and_tap_wall_in_list", return_value=False):
+                success = upgrader.upgrade_wall("gold")
+
+        self.assertFalse(success)
+        mock_dev.tap.assert_called_with(int(2400 * 0.25), int(1080 * 0.50))

@@ -132,6 +132,44 @@ class TestDeployZoneDetector(unittest.TestCase):
         self.assertEqual(hud[260, 50], 255)
         self.assertEqual(hud[125, 125], 0)
 
+    def test_09_isolated_blob_forbidden(self):
+        """Verifica que un componente conexo aislado en la máscara sea considerado prohibido."""
+        det = DeployZoneDetector.__new__(DeployZoneDetector)
+        det.session = None
+        det.input_name = "input"
+        det.output_name = "output"
+        det.input_shape = (1, 3, 288, 512)
+        det.last_mask = None
+        det.last_pts_bld = None
+        det.last_pts_grass = None
+
+        mask = np.zeros((1080, 2400), dtype=np.uint8)
+        mask[300:700, 900:1500] = 1
+        mask[200:260, 400:460] = 1
+
+        self.assertFalse(
+            det.is_point_deployable(430, 230, mask=mask, safety_margin_px=5),
+            "El edificio aislado debe considerarse zona prohibida",
+        )
+        self.assertTrue(
+            det.is_point_deployable(200, 200, mask=mask, safety_margin_px=5),
+            "Césped libre debe ser desplegable",
+        )
+
+    def test_10_none_mask_behavior(self):
+        """Verifica el comportamiento seguro cuando la máscara es None."""
+        det = DeployZoneDetector.__new__(DeployZoneDetector)
+        det.session = None
+        det.input_name = "input"
+        det.output_name = "output"
+        det.input_shape = (1, 3, 288, 512)
+        det.last_mask = None
+        det.last_pts_bld = None
+        det.last_pts_grass = None
+
+        res = det.is_point_deployable(500, 500, mask=None, safety_margin_px=10)
+        self.assertIsInstance(res, bool)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,7 +98,7 @@
     "sweep_rounds": 1,
     "use_spells": true,
     "use_super_wall_breakers": true,
-    "wb_per_breach": 1,
+    "wb_per_breach": 2,
     "wb_breach_exclusion_radius_px": 160.0,
     "swb_per_entry": 2,
     "swb_sequence_delay_sec": 0.2,

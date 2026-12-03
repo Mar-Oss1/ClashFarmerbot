@@ -503,6 +503,57 @@ class TestJumpPlannerIntegration(unittest.TestCase):
         self.assertEqual(len(jumps), 1)
         self.assertLess(np.hypot(jumps[0][0] - 1200, jumps[0][1] - 500), 120.0)
 
+    def test_deep_core_corridor_jump_generation(self):
+        """Verifica que un almacén oscuro en el núcleo profundo genere saltos encadenados."""
+        from attack.deployment_strategy import CANONICAL_CENTER, _compute_cluster_intersection_jump_targets
+
+        cx, cy = CANONICAL_CENTER
+        detections = [
+            Detection("storage_dark", 0.92, (int(cx - 25), int(cy - 25), int(cx + 25), int(cy + 25)), (int(cx), int(cy))),
+            Detection("storage_gold", 0.88, (1500, 480, 1550, 530), (1525, 505)),
+            Detection("storage_elixir", 0.85, (900, 480, 950, 530), (925, 505)),
+        ]
+        targets = _compute_cluster_intersection_jump_targets(detections, (self.w, self.h))
+        self.assertGreater(len(targets), 0, "Debe generar al menos 1 objetivo de salto")
+        max_jumps = int(SETTINGS.get("attack", {}).get("max_jumps", 4))
+        self.assertLessEqual(len(targets), max_jumps, f"No debe exceder max_jumps = {max_jumps}")
+
+    def test_rejects_jump_on_inner_wall_without_tier0_access(self):
+        """Rechaza un Salto en un muro interior sin acceso Tier 0 (`drop_point=None`)."""
+        from attack.jump_planner import prioritize_jump_targets_by_accessibility
+        from vision.accessibility import ClassifiedTarget, TIER_2
+
+        d_locked = Detection("storage_dark", 0.95, (1170, 470, 1230, 530), (1200, 500))
+        ct_no_drop = ClassifiedTarget(
+            detection=d_locked,
+            cls_name="storage_dark",
+            confidence=0.95,
+            bbox_xyxy=d_locked.bbox_xyxy,
+            center=d_locked.center,
+            base_point=(1200, 513),
+            tier=TIER_2,
+            wall_layers=2,
+            drop_point=None,
+            first_wall_point=(1100, 500),
+            distance_px=float("inf"),
+        )
+        jumps = prioritize_jump_targets_by_accessibility([ct_no_drop], max_jumps=4)
+        self.assertEqual(jumps, [])
+
+    def test_rejects_jump_without_storages_or_th_behind_wall(self):
+        """Rechaza un Salto en muro vacío o con solo recolectores (sin almacenes/TH a <=260 px)."""
+        from attack.jump_planner import prioritize_jump_targets_by_accessibility
+        from vision.accessibility import ClassifiedTarget, TIER_1
+
+        c1 = Detection("collector_gold", 0.90, (900, 420, 960, 480), (930, 450))
+        c2 = Detection("collector_elixir", 0.90, (920, 490, 980, 550), (950, 520))
+        cts = [
+            ClassifiedTarget(c1, "collector_gold", 0.90, c1.bbox_xyxy, c1.center, (930, 463), TIER_1, 1, (750, 463), (840, 463), 180.0),
+            ClassifiedTarget(c2, "collector_elixir", 0.90, c2.bbox_xyxy, c2.center, (950, 533), TIER_1, 1, (750, 533), (840, 533), 200.0),
+        ]
+        jumps = prioritize_jump_targets_by_accessibility(cts, max_jumps=4)
+        self.assertEqual(jumps, [])
+
 
 if __name__ == "__main__":
     unittest.main()
