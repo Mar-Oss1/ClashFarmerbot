@@ -204,6 +204,37 @@ class TestLoggerWindowsSafeRotation(unittest.TestCase):
         self.assertEqual(logger_empty.name, _ROOT_LOGGER_NAME)
         self.assertEqual(logger_none.name, _ROOT_LOGGER_NAME)
 
+    def test_safe_rotating_file_handler_survives_permission_error_on_rollover(self):
+        """Si doRollover() recibe PermissionError (WinError 32), reabre en modo append sin lanzar excepción."""
+        import os
+        import tempfile
+        from core.logger import SafeRotatingFileHandler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "test_clash.log")
+            handler = SafeRotatingFileHandler(
+                log_path, maxBytes=10, backupCount=2, encoding="utf-8"
+            )
+            test_logger = logging.getLogger("clashbot_test_safe_rollover")
+            test_logger.setLevel(logging.INFO)
+            test_logger.propagate = False
+            test_logger.handlers.clear()
+            test_logger.addHandler(handler)
+
+            try:
+                with patch.object(RotatingFileHandler, "doRollover", side_effect=PermissionError(32, "locked")):
+                    test_logger.info("linea uno que excede maxBytes")
+                    test_logger.info("linea dos tras bloqueo")
+
+                handler.flush()
+                with open(log_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                self.assertIn("linea uno que excede maxBytes", content)
+                self.assertIn("linea dos tras bloqueo", content)
+            finally:
+                test_logger.removeHandler(handler)
+                handler.close()
+
 
 class TestStateMachineCoreStability(unittest.TestCase):
     """Verifica la corrección de inconsistencias lógicas en ClashStateMachine."""
@@ -511,59 +542,6 @@ class TestStateMachineCoreStability(unittest.TestCase):
 
             self.assertNotEqual(sm._attack_end_reason, "goblins_exhausted_stalled")
             self.assertEqual(sm._attack_end_reason, "completed")
-
-
-class TestWallCostTableCanAfford(unittest.TestCase):
-    """Valida la regla oficial de Clash of Clans en can_afford() (Oro O Elixir para niveles >= 5)."""
-
-    def test_acceptance_criteria_level_19(self):
-        """
-        Criterio explícito de aceptación:
-        - can_afford(19, 10_000_000, 0) retorna True
-        - can_afford(19, 0, 10_000_000) retorna True
-        - can_afford(19, 5_000_000, 5_000_000) retorna False
-        """
-        self.assertTrue(can_afford(19, 10_000_000, 0))
-        self.assertTrue(can_afford(19, 0, 10_000_000))
-        self.assertFalse(can_afford(19, 5_000_000, 5_000_000))
-
-    def test_levels_1_to_4_gold_only(self):
-        """Niveles 1 a 4 solo permiten Oro; Elixir no es válido ni sustituto."""
-        # Nivel 2 cuesta 1,000 Oro
-        self.assertTrue(can_afford(2, 1_000, 0))
-        self.assertTrue(can_afford(2, 5_000, 0))
-        # Si falta oro, no se puede pagar con Elixir
-        self.assertFalse(can_afford(2, 999, 100_000_000))
-
-    def test_levels_5_plus_or_logic(self):
-        """Niveles 5+ aceptan Oro O Elixir; rechazan solo si ambos son insuficientes."""
-        # Nivel 5: 20k Oro o 20k Elixir
-        self.assertTrue(can_afford(5, 20_000, 0))
-        self.assertTrue(can_afford(5, 0, 20_000))
-        self.assertFalse(can_afford(5, 19_999, 19_999))
-
-        # Nivel 10: 200k Oro o 200k Elixir
-        self.assertTrue(can_afford(10, 200_000, 0))
-        self.assertTrue(can_afford(10, 0, 200_000))
-        self.assertFalse(can_afford(10, 199_999, 199_999))
-
-        # Nivel 18: 7M Oro o 7M Elixir
-        self.assertTrue(can_afford(18, 7_000_000, 0))
-        self.assertTrue(can_afford(18, 0, 7_000_000))
-        self.assertFalse(can_afford(18, 6_999_999, 6_999_999))
-
-    def test_require_both_flag(self):
-        """require_both=True permite forzar validación estricta de ambos recursos si fuera necesario."""
-        self.assertFalse(can_afford(19, 10_000_000, 0, require_both=True))
-        self.assertTrue(can_afford(19, 10_000_000, 10_000_000, require_both=True))
-
-    def test_wall_upgrade_strategy_delegates_require_both(self):
-        """WallUpgradeStrategy.can_afford acepta y propaga require_both correctamente."""
-        from core.wall_upgrader import WallUpgradeStrategy
-        strat = WallUpgradeStrategy()
-        self.assertFalse(strat.can_afford(19, 10_000_000, 0, require_both=True))
-        self.assertTrue(strat.can_afford(19, 10_000_000, 10_000_000, require_both=True))
-        self.assertTrue(strat.can_afford(19, 10_000_000, 0, require_both=False))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,23 @@ _ROOT_LOGGER_NAME = "clashbot"
 _lock = threading.Lock()
 
 
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler tolerante a bloqueos transitorios de archivo en Windows (WinError 32)."""
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except PermissionError:
+            if self.stream is not None:
+                try:
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+            self.mode = "a"
+            self.stream = self._open()
+
+
 def _ensure_root_logger() -> logging.Logger:
     root = logging.getLogger(_ROOT_LOGGER_NAME)
     if root.handlers:
@@ -32,7 +49,7 @@ def _ensure_root_logger() -> logging.Logger:
         console_handler.setFormatter(formatter)
         root.addHandler(console_handler)
 
-        file_handler = RotatingFileHandler(
+        file_handler = SafeRotatingFileHandler(
             LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
         )
         file_handler.setFormatter(formatter)
