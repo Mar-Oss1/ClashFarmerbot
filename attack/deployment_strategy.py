@@ -974,6 +974,10 @@ class DeploymentStrategy:
         self._opened_wall_breaches: list[tuple[int, int]] = []
         self._used_jump_points: list[tuple[int, int]] = []
         self._cast_spells_log: list[tuple[str, int, int]] = []
+        self._tier_counts_summary: dict[int, int] = {0: 0, 1: 0, 2: 0}
+        self._loot_ge_window: list[tuple[float, int]] = []
+        self._dloot_early_exit: bool = False
+        self._initial_troop_inventory: dict[str, int] = {}
         self._heroes_deployed_in_battle: bool = False
         self._last_red_zone_bounced: bool = False
         self._active_zone_screen: np.ndarray | None = None
@@ -1075,6 +1079,10 @@ class DeploymentStrategy:
                 return None, {}
 
             acc_map = {id(t.detection): t for t in res.targets}
+            if not hasattr(self, "_tier_counts_summary") or self._tier_counts_summary is None:
+                self._tier_counts_summary = {0: 0, 1: 0, 2: 0}
+            for t_k in (0, 1, 2):
+                self._tier_counts_summary[t_k] = self._tier_counts_summary.get(t_k, 0) + res.tier_counts.get(t_k, 0)
             log.info(
                 "🗺️ [%s] Accesibilidad raycast: T0=%d | T1=%d | T2=%d",
                 zone_name,
@@ -1123,7 +1131,83 @@ class DeploymentStrategy:
             "jump": int(cfg_inv.get("jump", 4)),
             "haste": int(cfg_inv.get("haste", 3)),
         }
+        self._initial_troop_inventory = dict(self._troop_inventory)
         return self._troop_inventory
+
+    def get_attack_usage_summary(self) -> dict[str, Any]:
+        """Retorna conteo de Saltos, WB, Aceleraciones usados y `tier_counts` del ataque actual."""
+        init_inv = getattr(self, "_initial_troop_inventory", {}) or {}
+        curr_inv = getattr(self, "_troop_inventory", {}) or {}
+        jumps_used = max(
+            len(getattr(self, "_used_jump_points", [])),
+            max(0, int(init_inv.get("jump", 0)) - int(curr_inv.get("jump", 0))),
+        )
+        wb_used = max(0, int(init_inv.get("swb", 0)) - int(curr_inv.get("swb", 0)))
+        haste_used = max(0, int(init_inv.get("haste", 0)) - int(curr_inv.get("haste", 0)))
+        tiers = dict(getattr(self, "_tier_counts_summary", {0: 0, 1: 0, 2: 0}) or {0: 0, 1: 0, 2: 0})
+        return {
+            "jumps_used": jumps_used,
+            "wb_used": wb_used,
+            "haste_used": haste_used,
+            "tier_counts": tiers,
+        }
+
+    def _check_interzone_dloot_exit(self, zone_label: str, screen: np.ndarray | None = None) -> bool:
+        """
+        Evalúa la tasa marginal de botín (`delta_loot` en ventana móvil de 6s) al terminar
+        una zona/paneo para cortar ataques muertos antes de quemar todo el ejército.
+        """
+        atk_cfg = SETTINGS.get("attack", {})
+        if not bool(atk_cfg.get("enable_dloot_exit", False)):
+            return False
+        if self.device is None:
+            return False
+
+        cur_screen = screen
+        if cur_screen is None:
+            try:
+                cur_screen = self.device.screenshot()
+            except Exception:
+                cur_screen = None
+        if cur_screen is None or not isinstance(cur_screen, np.ndarray) or cur_screen.size == 0:
+            return False
+
+        try:
+            loot = self._get_resource_reader().read_enemy_loot(cur_screen)
+        except Exception:
+            return False
+        if not is_loot_known(loot):
+            return False
+
+        now = time.monotonic()
+        start_ts = getattr(self, "_battle_start_ts", None)
+        if start_ts is None:
+            start_ts = now
+            self._battle_start_ts = start_ts
+
+        combined_ge = int(loot["gold"]) + int(loot["elixir"])
+        if not hasattr(self, "_loot_ge_window") or self._loot_ge_window is None:
+            self._loot_ge_window = []
+        self._loot_ge_window.append((now, combined_ge))
+        while len(self._loot_ge_window) > 1 and (now - self._loot_ge_window[1][0]) >= 6.0:
+            self._loot_ge_window.pop(0)
+
+        elapsed = now - float(start_ts)
+        min_rate = int(atk_cfg.get("min_loot_rate_6s", 35000))
+        if elapsed >= 15.0 and (now - self._loot_ge_window[0][0]) >= 5.5:
+            delta_loot = self._loot_ge_window[0][1] - combined_ge
+            if delta_loot < min_rate:
+                log.info(
+                    "⚡ [%s] Rendimiento marginal bajo entre zonas (dLoot/6s=%d < %d) tras %.1fs — corte temprano (low_loot_rate_exit).",
+                    zone_label,
+                    delta_loot,
+                    min_rate,
+                    elapsed,
+                )
+                self._dloot_early_exit = True
+                self._early_exit_reason = "low_loot_rate_exit"
+                return True
+        return False
 
     def _stroke(self, rel_pts: list[tuple[float, float]], seconds: float = 1.3, anchor_sec: float = 0.60, offset: tuple[int, int] = (0, 0)):
         w, h = self.device.width, self.device.height
@@ -1575,6 +1659,8 @@ class DeploymentStrategy:
                     village_center=village_anchor,
                     screen_size=(s_w, s_h),
                     zone_name=zone_name,
+                    inward_shift_px=0.0 if accessibility_map else None,
+                    upward_shift_px=0.0 if accessibility_map else None,
                     safe_x_min=self._SAFE_X_MIN,
                     safe_x_max=self._SAFE_X_MAX,
                     safe_y_min=safe_y_min,
@@ -3591,6 +3677,43 @@ class DeploymentStrategy:
         # Ordenar alcanzables priorizando vías abiertas y luego por botín
         reachable_targets.sort(key=target_openness_rank)
 
+        if acc_map:
+            wb_excl = float(SETTINGS.get("attack", {}).get("wb_breach_exclusion_radius_px", 160.0))
+            open_targets = []
+            skipped_closed_count = 0
+            for d_item, (r_dx, r_dy) in reachable_targets:
+                ct_item = acc_map.get(id(d_item))
+                if ct_item is not None and ct_item.tier >= 1:
+                    fwp = getattr(ct_item, "first_wall_point", None)
+                    has_jump = any(
+                        np.hypot(d_item.center[0] - jx, d_item.center[1] - jy) < 160.0
+                        or (fwp is not None and np.hypot(fwp[0] - jx, fwp[1] - jy) < 160.0)
+                        for jx, jy in self._used_jump_points
+                    )
+                    has_wb_drop = any(
+                        np.hypot(r_dx - bx, r_dy - by) < wb_excl
+                        for bx, by in self._opened_breaches
+                    )
+                    has_wb_wall = bool(
+                        fwp is not None
+                        and any(
+                            np.hypot(fwp[0] - bx, fwp[1] - by) < wb_excl
+                            for bx, by in getattr(self, "_opened_wall_breaches", [])
+                        )
+                    )
+                    if not (has_jump or has_wb_drop or has_wb_wall):
+                        skipped_closed_count += 1
+                        unreached_targets.append(d_item)
+                        continue
+                open_targets.append((d_item, (r_dx, r_dy)))
+            reachable_targets = open_targets
+            if skipped_closed_count > 0:
+                log.info(
+                    "🧱 [%s] Objetivos Tier 1/2 omitidos por falta de brecha/salto: %d",
+                    zone_name,
+                    skipped_closed_count,
+                )
+
         min_drop_sep = float(SETTINGS.get("attack", {}).get("min_drop_separation_px", 18.0))
         min_burst_sep = float(SETTINGS.get("attack", {}).get("min_burst_tap_separation_px", 5.0))
         red_push_px = float(SETTINGS.get("attack", {}).get("red_zone_outward_push_px", 45.0))
@@ -3931,6 +4054,9 @@ class DeploymentStrategy:
         self._opened_wall_breaches = []
         self._used_jump_points.clear()
         self._cast_spells_log = []
+        self._tier_counts_summary = {0: 0, 1: 0, 2: 0}
+        self._loot_ge_window = []
+        self._dloot_early_exit = False
         self._heroes_deployed_in_battle = False
         self._last_red_zone_bounced = False
         self._exterior_only_exit = False
@@ -3944,6 +4070,7 @@ class DeploymentStrategy:
         live_goblin_count = getattr(getattr(self, "_battle_slots", None), "goblin_count", None)
         if isinstance(live_goblin_count, int) and live_goblin_count > 0:
             self._troop_inventory["goblins"] = live_goblin_count
+            self._initial_troop_inventory["goblins"] = live_goblin_count
             log.info("🔢 Conteo real de duendes detectado en barra: %d (sobrescribiendo fallback).", live_goblin_count)
         if detections:
             detections = self.filter_detections_by_target_resource(detections)
@@ -4017,6 +4144,13 @@ class DeploymentStrategy:
         )
 
         total_center_deployed = phase1_deployed + deployed_center
+        if self._check_interzone_dloot_exit("CENTRO", screen=screen_centered):
+            try:
+                self._save_quota_attack_debug_image(deployed_drops_log)
+            except Exception:
+                pass
+            return True
+
         forced_ns_pan = bool(
             enable_pan
             and (total_center_deployed == 0 or getattr(self, "_last_red_zone_bounced", False))
@@ -4087,6 +4221,10 @@ class DeploymentStrategy:
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Norte al Centro...")
                     self._pan_flank("north", reverse=True)
                     HumanBehavior.sleep_jittered(0.50, spread=0.14)
+                if self._check_interzone_dloot_exit("NORTE"):
+                    will_visit_south = False
+                    will_visit_east = False
+                    will_visit_west = False
 
             # ── FASE 3: FLANCO SUR ───────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
@@ -4134,6 +4272,9 @@ class DeploymentStrategy:
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Sur al Centro...")
                     self._pan_flank("south", reverse=True)
                     HumanBehavior.sleep_jittered(0.50, spread=0.14)
+                if self._check_interzone_dloot_exit("SUR"):
+                    will_visit_east = False
+                    will_visit_west = False
 
             if SETTINGS.get("attack", {}).get("recenter_zoom_between_axes", False):
                 self.device.zoom_out()
@@ -4161,6 +4302,8 @@ class DeploymentStrategy:
                     log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Este al Centro...")
                     self._pan_flank("east", reverse=True)
                     HumanBehavior.sleep_jittered(0.50, spread=0.14)
+                if self._check_interzone_dloot_exit("ESTE"):
+                    will_visit_west = False
 
             # ── FASE 5: FLANCO OESTE ─────────────────────────────────────────
             if not self._has_useful_troops_for_flank():

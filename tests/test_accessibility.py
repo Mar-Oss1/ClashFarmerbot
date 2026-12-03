@@ -286,6 +286,63 @@ class TestAccessibilityDeploymentIntegration(unittest.TestCase):
         self.assertEqual(len(jumps), 1)
         self.assertEqual(jumps[0][1], (720, 443))
 
+    def test_skips_unbreached_tier1_targets_in_goblin_loop(self):
+        """Objetivos Tier >= 1 sin brecha WB ni Salto se omiten y no gastan duendes."""
+        strat, _ = self._make_strategy()
+        strat._troop_inventory["swb"] = 0
+        strat._troop_inventory["jump"] = 0
+        screen, no_deploy_mask, wall_mask, green_hull, red_contour = self._make_synthetic_village()
+        det_walled = Detection("storage_gold", 0.95, (720, 420, 790, 490), (755, 455))
+        fake_det = MagicMock()
+        fake_det.is_ready.return_value = True
+
+        with patch("attack.deployment_strategy.get_detector", return_value=fake_det), \
+             patch.object(strat, "_resolve_deploy_mask_for_screen", return_value=(no_deploy_mask, None)), \
+             patch.object(strat, "_freeze_clean_deploy_mask"), \
+             patch.object(strat, "_ensure_goblins_selected", return_value=True):
+            deployed, unreached = strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=[],
+                skip_spells=True,
+                precomputed_screen=screen,
+                precomputed_detections=[det_walled],
+                precomputed_green=green_hull,
+                precomputed_red=red_contour,
+                precomputed_wall_mask=wall_mask,
+            )
+
+        self.assertEqual(deployed, 0)
+        self.assertEqual(strat._troop_inventory["goblins"], 80)
+        self.assertIn(det_walled, unreached)
+
+    def test_interzone_dloot_exit_triggers_low_loot_rate_exit(self):
+        """Evalúa dLoot/dt entre zonas y dispara low_loot_rate_exit si delta_loot < min_loot_rate_6s."""
+        import time
+        strat, _ = self._make_strategy()
+        strat._battle_start_ts = time.monotonic() - 16.0
+        strat._loot_ge_window = [(time.monotonic() - 6.0, 500000)]
+        reader_mock = MagicMock()
+        reader_mock.read_enemy_loot.return_value = {"gold": 240000, "elixir": 250000, "dark_elixir": 1000}
+
+        with patch("attack.deployment_strategy.SETTINGS", {"attack": {"enable_dloot_exit": True, "min_loot_rate_6s": 35000}}), \
+             patch.object(strat, "_get_resource_reader", return_value=reader_mock):
+            triggered = strat._check_interzone_dloot_exit("NORTE")
+
+        self.assertTrue(triggered)
+        self.assertTrue(strat._dloot_early_exit)
+        self.assertEqual(strat._early_exit_reason, "low_loot_rate_exit")
+
+    def test_get_attack_usage_summary_counts(self):
+        strat, _ = self._make_strategy()
+        strat._initial_troop_inventory = {"goblins": 96, "swb": 8, "jump": 4, "haste": 3}
+        strat._troop_inventory = {"goblins": 40, "swb": 6, "jump": 2, "haste": 1}
+        strat._tier_counts_summary = {0: 5, 1: 4, 2: 2}
+        summary = strat.get_attack_usage_summary()
+        self.assertEqual(summary["jumps_used"], 2)
+        self.assertEqual(summary["wb_used"], 2)
+        self.assertEqual(summary["haste_used"], 2)
+        self.assertEqual(summary["tier_counts"], {0: 5, 1: 4, 2: 2})
+
 
 if __name__ == "__main__":
     unittest.main()

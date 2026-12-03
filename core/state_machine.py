@@ -73,6 +73,7 @@ class ClashStateMachine:
         self._attack_next_count: int = 0
         self._attack_destruction_pct: float | None = None
         self._attack_end_reason: str = "completed"
+        self._attack_offered_loot: dict[str, int] | None = None
 
         # Pausas humanas entre ataques (solo en MAIN_VILLAGE)
         self.breaks_taken: int = 0
@@ -504,6 +505,23 @@ class ClashStateMachine:
         """Registra el ataque en SQLite sin bloquear ni interrumpir la máquina de estados."""
         try:
             gain = loot_gain or {}
+            offered = getattr(self, "_attack_offered_loot", None) or {}
+            offered_ge = int(offered.get("gold") or 0) + int(offered.get("elixir") or 0)
+            stolen_ge = int(gain.get("gold", 0) or 0) + int(gain.get("elixir", 0) or 0)
+            usage = (
+                self.deployer.get_attack_usage_summary()
+                if hasattr(self, "deployer") and hasattr(self.deployer, "get_attack_usage_summary")
+                else {}
+            )
+            log.info(
+                "📊 [RESUMEN ATAQUE] ofrecido=%s vs robado=%s | saltos=%d | wb=%d | aceleraciones=%d | tier_counts=%s",
+                f"{offered_ge:,}",
+                f"{stolen_ge:,}",
+                int(usage.get("jumps_used", 0)),
+                int(usage.get("wb_used", 0)),
+                int(usage.get("haste_used", 0)),
+                usage.get("tier_counts", {}),
+            )
             duration_s = (
                 max(0.0, time.monotonic() - self._attack_start_mono)
                 if self._attack_start_mono is not None
@@ -528,6 +546,7 @@ class ClashStateMachine:
             self._attack_next_count = 0
             self._attack_destruction_pct = None
             self._attack_end_reason = "completed"
+            self._attack_offered_loot = None
 
     def run_forever(self, max_attacks: int | None = None):
         log.info("Iniciando bucle de control CLASH_FARMER_BOT_V2 (máx ataques: %s)...", max_attacks or "infinito")
@@ -755,6 +774,7 @@ class ClashStateMachine:
                 self._attack_strategy = self.active_army_type
                 self._attack_destruction_pct = None
                 self._attack_end_reason = "completed"
+                self._attack_offered_loot = dict(loot) if isinstance(loot, dict) else None
                 self.state = BotState.ATTACKING
             else:
                 self.ledger.villages_skipped += 1
@@ -776,12 +796,18 @@ class ClashStateMachine:
                 success = self.edrag_deployer.execute_attack()
             else:
                 self.deployer._exterior_only_exit = False
+                self.deployer._dloot_early_exit = False
                 self.deployer._early_exit_reason = ""
                 success = self.deployer.execute_attack()
                 if getattr(self.deployer, "_exterior_only_exit", False):
                     self._attack_end_reason = (
                         getattr(self.deployer, "_early_exit_reason", "exterior_clear_only")
                         or "exterior_clear_only"
+                    )
+                elif getattr(self.deployer, "_dloot_early_exit", False):
+                    self._attack_end_reason = (
+                        getattr(self.deployer, "_early_exit_reason", "low_loot_rate_exit")
+                        or "low_loot_rate_exit"
                     )
 
             # Monitoreo de salud de detectores (yolo / wall_seg) para Circuit Breaker
@@ -796,7 +822,11 @@ class ClashStateMachine:
                 self.report_detector_status("wall_seg", ok=wall_seg_ok, screen=fail_scr, reason="WallSeg detector failed")
 
             if success:
-                self.state = BotState.WAITING_BATTLE_END
+                if self.active_army_type != "edrag_rush" and getattr(self.deployer, "_dloot_early_exit", False):
+                    self.finish_battle_sequence(allow_surrender=True)
+                    self.state = BotState.COLLECTING_LOOT
+                else:
+                    self.state = BotState.WAITING_BATTLE_END
             else:
                 self._attack_end_reason = "aborted_deploy_failed"
                 self.clean_surrender()
@@ -957,7 +987,9 @@ class ClashStateMachine:
                 consecutive_same_loot = 0
                 last_known_total_loot: int | None = None
                 loot_drop_ts = t0
-                loot_ge_window: list[tuple[float, int]] = []
+                loot_ge_window: list[tuple[float, int]] = list(
+                    getattr(self.deployer, "_loot_ge_window", []) or []
+                )
                 last_damage: int | None = None
                 last_damage_increase_time = t0
 
