@@ -160,6 +160,16 @@ def validate_settings(settings: dict | None = None) -> list[str]:
         if not os.path.exists(tmpl_path):
             warnings.append(f"Plantilla crítica no encontrada en assets/buttons: '{tmpl}'")
 
+    # 4B. Template de tropa de evento si event_spam_mode está activo
+    if bool(atk.get("event_spam_mode", False)):
+        ev_tpl = atk.get("event_troop_template")
+        if not ev_tpl:
+            warnings.append("attack.event_spam_mode está activo pero falta 'attack.event_troop_template'")
+        else:
+            ev_full = os.path.join(PROJECT_ROOT, ev_tpl) if not os.path.isabs(ev_tpl) else ev_tpl
+            if not os.path.exists(ev_full):
+                warnings.append(f"Template de tropa de evento no encontrado: '{ev_tpl}'")
+
     # 5. Límites de sesión, pausas humanas y circuit breaker (opcionales)
     sess_limits = settings.get("session_limits", {})
     if isinstance(sess_limits, dict):
@@ -180,6 +190,13 @@ def validate_settings(settings: dict | None = None) -> list[str]:
                     or float(rng[0]) > float(rng[1])
                 ):
                     warnings.append(f"human_breaks.{rng_key} rango inválido: {rng}")
+        if "hourly_break_minutes" in h_breaks and h_breaks["hourly_break_minutes"] is not None:
+            hb_val = h_breaks["hourly_break_minutes"]
+            if isinstance(hb_val, (list, tuple)):
+                if len(hb_val) != 2 or float(hb_val[0]) < 0 or float(hb_val[0]) > float(hb_val[1]):
+                    warnings.append(f"human_breaks.hourly_break_minutes rango inválido: {hb_val}")
+            elif float(hb_val) < 0:
+                warnings.append(f"human_breaks.hourly_break_minutes no puede ser negativo: {hb_val}")
 
     cb_cfg = settings.get("circuit_breaker", {})
     if isinstance(cb_cfg, dict) and "max_consecutive_failures" in cb_cfg:

@@ -227,11 +227,13 @@ class ResourceReader:
         best_scale = None
         best_val = None
         best_metric = (-1, -1.0)
+        all_cands: list[tuple[int, float, int, int]] = []
 
         for s in SCALES:
             cands_s = self._candidates(roi_bin, floor=0.65, bank=self._get_bank_for_scale(s))
             if not cands_s:
                 continue
+            all_cands.extend(cands_s)
             for thr in (0.80, 0.74, 0.68, 0.65):
                 dets_s = _postprocess(self._nms(cands_s, thr))
                 if self._valid_grouping(dets_s):
@@ -248,8 +250,8 @@ class ResourceReader:
                 self._preferred_scale[cat] = best_scale
             return best_val
 
-        # 3. Fallback global sobre el banco combinado por si se requieren templates múltiples
-        cands_global = self._candidates(roi_bin, floor=0.65)
+        # 3. Fallback global reutilizando candidatos acumulados de todas las escalas (sin duplicar matchTemplate)
+        cands_global = all_cands
         best_global_metric = (-1, -1.0)
         best_global_val = None
         for thr in (0.80, 0.74, 0.68, 0.65):
@@ -281,12 +283,6 @@ class ResourceReader:
             result[key] = self._read_number_from_roi(roi, composite_key)
         return result
 
-        for key, (ry1, ry2, rx1, rx2) in roi_map.items():
-            roi = screen_gray[int(h * ry1):int(h * ry2), int(w * rx1):int(w * rx2)]
-            composite_key = f"{category}_{key}" if category else key
-            result[key] = self._read_number_from_roi(roi, composite_key)
-        return result
-
     @staticmethod
     def _format_resource(val: int | None) -> str:
         return f"{val:,}" if val is not None else "??"
@@ -301,17 +297,31 @@ class ResourceReader:
         )
         return loot
 
-    def read_enemy_loot_stable(self, screenshot_fn, needed: int = 2, timeout: float = 4.0, interval: float = 0.2) -> dict[str, int] | None:
+    def read_enemy_loot_stable(
+        self,
+        screenshot_fn,
+        needed: int = 2,
+        timeout: float = 4.0,
+        interval: float = 0.2,
+        initial_screen=None,
+    ) -> dict[str, int] | None:
         """
         Espera a que la lectura sea consistente en 2 capturas consecutivas
         para evitar lecturas durante la animación de conteo inicial.
+        Si se provee `initial_screen`, se reutiliza como primera muestra para ahorrar 1 captura ADB.
         """
         t0 = time.monotonic()
         last = None
         streak = 0
+        pending_screen = initial_screen
 
         while time.monotonic() - t0 < timeout:
-            loot = self._extract_rois(screenshot_fn(), self.enemy_rois, category="enemy")
+            if pending_screen is not None:
+                frame = pending_screen
+                pending_screen = None
+            else:
+                frame = screenshot_fn()
+            loot = self._extract_rois(frame, self.enemy_rois, category="enemy")
             if all(v is not None for v in loot.values()):
                 if loot == last:
                     streak += 1

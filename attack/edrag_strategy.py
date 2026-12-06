@@ -763,6 +763,7 @@ class EDragStrategy:
         """
         atk_cfg = SETTINGS.get("attack", {})
         cfg = atk_cfg.get("edrag_rush", {})
+        event_spam_mode = bool(atk_cfg.get("event_spam_mode", False))
         target_pct = int(cfg.get("target_destruction_percent", 70))
         stagnation_sec = float(cfg.get("damage_stagnation_timeout_sec", 5.0))
         min_combat_sec = float(cfg.get("min_combat_duration_before_stagnation_sec", 12.0))
@@ -797,7 +798,7 @@ class EDragStrategy:
                     if self._last_damage_pct is None or pct > self._last_damage_pct:
                         self._last_damage_pct = pct
                         self._last_damage_increase_ts = now
-                    if pct >= target_pct:
+                    if not event_spam_mode and pct >= target_pct:
                         return True, f"target_reached_{pct}pct"
 
             # 3. Cierre inteligente por botín restante bajo + destrucción estancada
@@ -1149,11 +1150,31 @@ class EDragStrategy:
         self.device.tap(jx, jy)
         return jx, jy
 
+    @staticmethod
+    def _is_battle_slot_colored(
+        screen: np.ndarray | None,
+        slot_pos: tuple[int, int],
+        sat_threshold: float = 26.0,
+    ) -> bool:
+        """Retorna True si la viñeta de la tropa en `slot_pos` sigue con color (no gris/agotada)."""
+        if screen is None or getattr(screen, "size", 0) == 0 or float(np.std(screen)) <= 2.0:
+            return False
+        h, w = screen.shape[:2]
+        cx, cy = int(slot_pos[0]), int(slot_pos[1])
+        x1, x2 = max(0, cx - 22), min(w, cx + 22)
+        y1, y2 = max(0, cy - 22), min(h, cy + 22)
+        if x2 <= x1 or y2 <= y1:
+            return False
+        roi = screen[y1:y2, x1:x2]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        return float(hsv[:, :, 1].mean()) >= sat_threshold
+
     def _deploy_edrag_sweep(
         self,
         edrag_pos: tuple[int, int],
         sweep_pts: list[tuple[int, int]],
         safe_bounds: tuple[int, int, int, int],
+        duration_multiplier: float = 1.0,
     ) -> list[tuple[int, int]]:
         """
         Despliega los Dragones Eléctricos en un barrido horizontal/diagonal continuo (`stroke_points`)
@@ -1178,8 +1199,9 @@ class EDragStrategy:
 
         has_stroke = hasattr(self.device, "stroke_points") and callable(getattr(self.device, "stroke_points"))
         if has_stroke and len(jittered_pts) >= 2:
-            dur = round(HumanBehavior.jitter_delay(self.sweep_stroke_duration_sec, spread=self.delay_jitter_spread, min_sec=0.05), 3)
-            anch = round(HumanBehavior.jitter_delay(self.sweep_anchor_sec, spread=self.delay_jitter_spread, min_sec=0.05), 3)
+            mult = max(1.0, float(duration_multiplier))
+            dur = round(HumanBehavior.jitter_delay(self.sweep_stroke_duration_sec * mult, spread=self.delay_jitter_spread, min_sec=0.05), 3)
+            anch = round(HumanBehavior.jitter_delay(self.sweep_anchor_sec * mult, spread=self.delay_jitter_spread, min_sec=0.05), 3)
             log.info("🌊 [SWEEP] Barrido continuo de E-Drags por %s (dur=%.2fs, anchor=%.2fs)", jittered_pts, dur, anch)
             self.device.stroke_points(jittered_pts, duration=dur, anchor_sec=anch)
             HumanBehavior.sleep_jittered(0.18, spread=self.delay_jitter_spread)
@@ -1390,9 +1412,24 @@ class EDragStrategy:
 
         # 3. Localizar tropas, hechizos (Haste prioritario, Rage respaldo) y héroes en barra
         slots = self.army.scan_battle_bar(screen)
-        edrag_pos = getattr(slots, "edrag", None)
-        if edrag_pos is None and hasattr(self.army, "find_edrag_in_battle_bar"):
-            edrag_pos = self.army.find_edrag_in_battle_bar(screen)
+        atk_cfg = SETTINGS.get("attack", {}) if isinstance(SETTINGS, dict) else {}
+        event_spam_mode = bool(atk_cfg.get("event_spam_mode", False))
+        event_tpl = atk_cfg.get("event_troop_template", "templates/events/christmas/yeti_nevado.png")
+
+        if event_spam_mode:
+            event_pos = None
+            if hasattr(self.army, "find_event_troop_in_battle_bar"):
+                event_pos = self.army.find_event_troop_in_battle_bar(screen, template_path=event_tpl)
+            extra_edrag_pos = getattr(slots, "edrag", None)
+            if extra_edrag_pos is None and hasattr(self.army, "find_edrag_in_battle_bar"):
+                extra_edrag_pos = self.army.find_edrag_in_battle_bar(screen)
+            edrag_pos = event_pos or extra_edrag_pos
+        else:
+            event_pos = None
+            extra_edrag_pos = None
+            edrag_pos = getattr(slots, "edrag", None)
+            if edrag_pos is None and hasattr(self.army, "find_edrag_in_battle_bar"):
+                edrag_pos = self.army.find_edrag_in_battle_bar(screen)
 
         haste_pos = getattr(slots, "haste", None)
         if haste_pos is None and hasattr(self.army, "find_haste_spell_in_battle_bar"):
@@ -1410,12 +1447,16 @@ class EDragStrategy:
         spell_label = "HASTE" if (spell_pos is not None and spell_pos == haste_pos) else "RAGE"
 
         log.info("📦 Reconocimiento de barra de batalla:")
-        log.info("   • Dragones Eléctricos : %s", edrag_pos)
+        if event_spam_mode:
+            log.info("   • Tropa de Evento (%s) : %s", event_tpl, edrag_pos)
+        else:
+            log.info("   • Dragones Eléctricos : %s", edrag_pos)
         log.info("   • Hechizo de Avance   : %s (%s)", spell_pos, spell_label)
         log.info("   • Héroes detectados   : %s", list(heroes.keys()))
 
         if not edrag_pos:
-            log.warning("⚠️ No se detectó ranura dinámica de E-Drag. Usando ranura estándar en (407, 955)...")
+            troop_label = "tropa de evento" if event_spam_mode else "E-Drag"
+            log.warning("⚠️ No se detectó ranura dinámica de %s. Usando ranura estándar en (407, 955)...", troop_label)
             edrag_pos = (407, 955)
 
         if not self.use_horizontal_sweep:
@@ -1427,8 +1468,19 @@ class EDragStrategy:
         safe_bounds = self._safe_bounds()
         hud_mask = get_battle_hud_mask(self.h, self.w, include_drop_safe_strip=True)
 
-        # FASE 1: Barrido horizontal/diagonal distribuido de Dragones Eléctricos (sin espera de funnel)
-        deployed_sweep = self._deploy_edrag_sweep(edrag_pos, sweep_pts, safe_bounds)
+        # FASE 1: Barrido horizontal/diagonal distribuido de Dragones Eléctricos / Tropa de Evento (sin espera de funnel)
+        sweep_mult = 2.0 if (event_spam_mode and event_pos is not None) else 1.0
+        deployed_sweep = self._deploy_edrag_sweep(edrag_pos, sweep_pts, safe_bounds, duration_multiplier=sweep_mult)
+        if event_spam_mode and event_pos is not None:
+            for extra_idx in range(2):
+                chk_screen = self.device.screenshot()
+                if not self._is_battle_slot_colored(chk_screen, event_pos):
+                    break
+                log.info("🎄 Tropa de evento aún visible con color (ronda extra #%d) — continuando despliegue...", extra_idx + 1)
+                self._deploy_edrag_sweep(event_pos, sweep_pts, safe_bounds, duration_multiplier=1.5)
+        if event_spam_mode and event_pos is not None and extra_edrag_pos is not None and extra_edrag_pos != event_pos:
+            log.info("🐉 Desplegando también E-Drags detectados en %s junto al barrido de evento...", extra_edrag_pos)
+            self._deploy_edrag_sweep(extra_edrag_pos, sweep_pts, safe_bounds)
         if deployed_sweep:
             hero_anchor = deployed_sweep[len(deployed_sweep) // 2]
 

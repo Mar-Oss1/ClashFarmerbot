@@ -76,6 +76,7 @@ def sync_settings(
     min_elixir: int,
     min_dark: int,
     attack_strategy: str,
+    event_spam_mode: bool | None = None,
 ) -> dict:
     """
     Sincroniza los valores ingresados en la GUI dentro de settings.json,
@@ -111,6 +112,8 @@ def sync_settings(
     atk["target_resource"] = norm_res
     atk["include_town_hall"] = bool(include_town_hall)
     atk["attack_strategy"] = attack_strategy
+    if event_spam_mode is not None:
+        atk["event_spam_mode"] = bool(event_spam_mode)
 
     # Guardar atómicamente o con indentación limpia
     with open(config_path, "w", encoding="utf-8") as f:
@@ -357,7 +360,14 @@ class BotLauncherApp(ctk.CTk):
             text="Mejora automática de muros (wall_upgrade_enabled)",
             font=ctk.CTkFont(size=12)
         )
-        self.wall_upgrade_switch.pack(anchor="w", pady=(5, 15))
+        self.wall_upgrade_switch.pack(anchor="w", pady=(5, 8))
+
+        self.event_spam_switch = ctk.CTkSwitch(
+            self.col_right,
+            text="Modo Evento Navideño (event_spam_mode)",
+            font=ctk.CTkFont(size=12)
+        )
+        self.event_spam_switch.pack(anchor="w", pady=(0, 15))
 
         # Frame de Botones de Acción
         self.btn_frame = ctk.CTkFrame(self, corner_radius=10)
@@ -500,6 +510,11 @@ class BotLauncherApp(ctk.CTk):
         else:
             self.strategy_menu.set("sneaky_farming")
 
+        if bool(self.settings.get("attack", {}).get("event_spam_mode", False)):
+            self.event_spam_switch.select()
+        else:
+            self.event_spam_switch.deselect()
+
     def _get_current_ui_values(self) -> dict:
         """Obtiene y valida los valores actualmente ingresados en la interfaz."""
         def _parse_int(val_str: str, default: int) -> int:
@@ -517,6 +532,7 @@ class BotLauncherApp(ctk.CTk):
             "min_elixir": _parse_int(self.entry_elixir.get(), 800000),
             "min_dark": _parse_int(self.entry_dark.get(), 7000),
             "attack_strategy": self.strategy_menu.get() or "sneaky_farming",
+            "event_spam_mode": bool(self.event_spam_switch.get()),
         }
 
     def _on_start_clicked(self):
@@ -537,13 +553,15 @@ class BotLauncherApp(ctk.CTk):
                 min_elixir=ui_vals["min_elixir"],
                 min_dark=ui_vals["min_dark"],
                 attack_strategy=ui_vals["attack_strategy"],
+                event_spam_mode=ui_vals["event_spam_mode"],
             )
             self._append_log("[GUI] ✅ Configuración sincronizada y guardada en settings.json\n")
             self._append_log(
                 f"[GUI] ⚙️ Parámetros: resource={ui_vals['target_resource']} | "
                 f"TH={ui_vals['include_town_hall']} | "
                 f"Muros={ui_vals['wall_upgrade_enabled']} | "
-                f"Estrategia={ui_vals['attack_strategy']}\n"
+                f"Estrategia={ui_vals['attack_strategy']} | "
+                f"Evento={ui_vals['event_spam_mode']}\n"
             )
         except Exception as e:
             log_gui_fatal_error(f"Error sincronizando settings.json en _on_start_clicked: {e}", e)

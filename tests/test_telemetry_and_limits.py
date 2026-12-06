@@ -389,6 +389,35 @@ class TestSessionLimitsAndHumanBreaks(unittest.TestCase):
             # Reprograma siguiente pausa en el futuro (entre 35 y 50 min)
             self.assertGreater(sm._next_break_ts, 999999.0)
 
+    def test_hourly_break_minutes_configurable_and_optional(self):
+        """Verifica descanso tras 1h configurable (0/None no altera, >0 ejecuta duración configurada)."""
+        sm = ClashStateMachine(
+            _make_mock_device(),
+            _make_mock_vision(),
+            telemetry=self.telemetry,
+            circuit_breaker=self.cb,
+            human_breaks={
+                "enabled": True,
+                "interval_min_range": [35, 50],
+                "duration_min_range": [3, 8],
+                "hourly_break_minutes": 8,
+            },
+        )
+        sm.state = BotState.MAIN_VILLAGE
+        sm._next_break_ts = 9999999.0
+        sm._next_hourly_break_ts = 5000.0
+
+        with patch("time.sleep", return_value=None) as mock_sleep:
+            # Antes de cumplirse 1h no dispara
+            self.assertFalse(sm.maybe_take_human_break(now=4999.0))
+            mock_sleep.assert_not_called()
+
+            # Al cumplirse 1h dispara exactamente 8 min (480s -> 480 llamadas de 1s)
+            self.assertTrue(sm.maybe_take_human_break(now=5000.0))
+            self.assertEqual(sm.breaks_taken, 1)
+            self.assertEqual(mock_sleep.call_count, 480)
+            self.assertGreaterEqual(sm._next_hourly_break_ts, 5000.0 + 480.0 + 3600.0)
+
 
 class TestCircuitBreaker(unittest.TestCase):
     """Verifica apertura, captura única en logs/fails/, reset y fallbacks/pausa segura."""

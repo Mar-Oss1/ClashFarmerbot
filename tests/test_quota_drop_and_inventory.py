@@ -1396,6 +1396,7 @@ class TestGoblinSlotExhaustionGuard(unittest.TestCase):
         }
         with patch("attack.deployment_strategy.SETTINGS", cfg), \
              patch("attack.deployment_strategy.get_detector", return_value=MagicMock(is_ready=lambda: True)), \
+             patch.object(strat, "_resolve_deploy_mask_for_screen", return_value=(None, None)), \
              patch("time.sleep"):
             deployed, _ = self.strat._execute_single_zone_quota_deploy(
                 zone_name="CENTRO",
@@ -1434,6 +1435,7 @@ class TestGoblinSlotExhaustionGuard(unittest.TestCase):
         }
         with patch("attack.deployment_strategy.SETTINGS", cfg), \
              patch("attack.deployment_strategy.get_detector", return_value=MagicMock(is_ready=lambda: True)), \
+             patch.object(strat, "_resolve_deploy_mask_for_screen", return_value=(None, None)), \
              patch("time.sleep"):
             deployed, _ = self.strat._execute_single_zone_quota_deploy(
                 zone_name="CENTRO",
@@ -1642,6 +1644,171 @@ class TestSuperWallBreakerSelection(unittest.TestCase):
         selected = strat._ensure_super_wall_breaker_selected(force_rescan=True)
         self.assertTrue(selected, "Debe retornar True cuando detecta SWB")
         mock_dev.tap.assert_called_with(520, 930)
+
+
+class TestFase2ASettleAndFlankROI(unittest.TestCase):
+    """Pruebas unitarias para Fase 2A + 2B: settle sin capturas, filtro ROI de flancos y omisión de último retorno."""
+
+    def test_wait_after_pan_skips_frame_settle_check_when_disabled(self):
+        mock_dev = MagicMock()
+        mock_dev.is_mock = False
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        mock_dev.wait_camera_settled = MagicMock(return_value=True)
+
+        strat = DeploymentStrategy(mock_dev, MagicMock(), MagicMock())
+        cfg = {"camera": {"use_frame_settle_check": False, "pan_settle_min_sec": 0.28, "pan_settle_max_sec": 0.42}}
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch("attack.deployment_strategy.HumanBehavior.sleep_range") as mock_sleep_range:
+            strat._wait_after_pan()
+
+        mock_dev.wait_camera_settled.assert_not_called()
+        mock_sleep_range.assert_called_once_with(0.28, 0.42)
+
+    def test_flank_roi_skips_low_value_flanks_and_last_reciprocal_return(self):
+        mock_dev = MagicMock()
+        mock_dev.is_mock = True
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        mock_dev.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+
+        strat = DeploymentStrategy(mock_dev, MagicMock(), MagicMock())
+        strat._offered_loot = {"gold": 800_000, "elixir": 800_000, "dark_elixir": 5_000}
+
+        # Inventario sin saltos ni SWB: Norte solo tiene 1 recolector (omitido), Sur tiene 2 recolectores (visitado, sin retorno recíproco)
+        unreached = [
+            Detection("collector_gold", 0.9, (1200, 100, 1250, 150), (1225, 125)),  # Norte: 1 recolector -> omitido
+            Detection("collector_elixir", 0.9, (1100, 920, 1150, 970), (1125, 945)),  # Sur #1
+            Detection("collector_dark", 0.9, (1300, 930, 1350, 980), (1325, 955)),    # Sur #2 -> visitado
+        ]
+
+        strat._reset_battle_inventory = MagicMock(return_value={"goblins": 40, "swb": 0, "jump": 0, "haste": 0})
+        strat._execute_single_zone_quota_deploy = MagicMock(
+            side_effect=[
+                (4, unreached),  # CENTRO
+                (4, []),         # SUR
+            ]
+        )
+        strat._pan_flank = MagicMock()
+        strat._check_interzone_dloot_exit = MagicMock(return_value=False)
+        strat._save_quota_attack_debug_image = MagicMock()
+
+        cfg = {
+            "attack": {
+                "enable_camera_pan": True,
+                "enable_full_cross_pan": False,
+                "two_phase_sneaky_enabled": False,
+                "min_remaining_loot_for_flank_pan": 220000,
+                "zone_attack_flanks": ["north", "south", "east", "west"],
+            }
+        }
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch("attack.deployment_strategy.jump_planner.classify_unreached_by_flank", return_value={
+                 "north": [unreached[0]],
+                 "south": [unreached[1], unreached[2]],
+                 "east": [],
+                 "west": [],
+             }):
+            strat._troop_inventory = {"goblins": 40, "swb": 0, "jump": 0, "haste": 0}
+            ok = strat._deploy_by_structure_quotas(
+                detections=unreached,
+                green_hull=np.array([[100, 100], [2300, 100], [2300, 900], [100, 900]], dtype=np.int32),
+                screen_size=(2400, 1080),
+                screen_centered=np.zeros((1080, 2400, 3), dtype=np.uint8),
+            )
+
+        self.assertTrue(ok)
+        # Solo debe panear hacia 'south' y NO hacer retorno recíproco (solo 1 llamada a _pan_flank)
+        strat._pan_flank.assert_called_once_with("south")
+
+    def test_interzone_dloot_does_not_abort_when_flanks_pending_and_goblins_available(self):
+        """Entre flancos, dLoot/6s bajo NO aborta si quedan flancos y goblins >= 10, pero SÍ aborta si botín < umbral."""
+        mock_dev = MagicMock()
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        dummy_scr = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        strat = DeploymentStrategy(mock_dev, MagicMock(), MagicMock())
+        strat._troop_inventory = {"goblins": 35, "swb": 0, "jump": 0, "haste": 0}
+        strat._offered_loot = {"gold": 1_000_000, "elixir": 1_000_000, "dark_elixir": 5_000}
+        strat._battle_start_ts = 100.0
+        strat._loot_ge_window = [(110.0, 1_500_000)]
+
+        fake_rr = MagicMock()
+        # 1) dLoot/6s = 1,500,000 - 1,490,000 = 10,000 (< 55,000), pero quedan flancos y 35 goblins -> NO aborta
+        # 2) Botín cae a 150,000 (< 220,000 umbral) -> SÍ aborta
+        fake_rr.read_enemy_loot = MagicMock(side_effect=[
+            {"gold": 745_000, "elixir": 745_000, "dark_elixir": 4_000},
+            {"gold": 75_000, "elixir": 75_000, "dark_elixir": 500},
+        ])
+        strat._get_resource_reader = MagicMock(return_value=fake_rr)
+
+        cfg = {"attack": {"enable_dloot_exit": True, "min_loot_rate_6s": 55000, "min_remaining_loot_for_flank_pan": 220000}}
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch("attack.deployment_strategy.time.monotonic", return_value=120.0):
+            aborted_pending = strat._check_interzone_dloot_exit("ESTE", screen=dummy_scr, has_pending_flanks=True)
+            self.assertFalse(aborted_pending)
+            self.assertFalse(strat._dloot_early_exit)
+
+            aborted_low_abs = strat._check_interzone_dloot_exit("ESTE", screen=dummy_scr, has_pending_flanks=True)
+            self.assertTrue(aborted_low_abs)
+            self.assertTrue(strat._dloot_early_exit)
+
+    def test_fast_deploy_uses_fast_tap_for_collectors_and_hold_burst_for_storages(self):
+        """Con fast_deploy_enabled=True, cuotas <=3 usan fast_tap y cuotas >=4 usan hold_burst."""
+        from core.device import Device
+        dev = Device(serial="test")
+        dev.is_mock = False
+        dev.width = 2400
+        dev.height = 1080
+        dev.fast_tap = MagicMock()
+        dev.hold_burst = MagicMock()
+        dev.raw_tap = MagicMock()
+        dev.tap = MagicMock()
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        dev.screenshot = MagicMock(return_value=screen)
+
+        strat = DeploymentStrategy(dev, MagicMock(), MagicMock())
+        strat._troop_inventory = {"goblins": 40, "swb": 0, "jump": 0, "haste": 0}
+        strat._cached_goblin_slot_pos = (420, 960)
+        strat._ensure_goblins_selected = MagicMock(return_value=True)
+        strat._is_goblin_slot_exhausted = MagicMock(return_value=False)
+
+        targets = [
+            Detection("storage_gold", 0.95, (720, 480, 770, 530), (745, 505)),   # cuota 6 -> hold_burst
+            Detection("collector_gold", 0.95, (720, 320, 770, 370), (745, 345)), # cuota 2 -> fast_tap x2
+        ]
+        green_rect = np.array([[650, 200], [1750, 200], [1750, 750], [650, 750]], dtype=np.int32)
+        red_rect = np.array([[850, 320], [1550, 320], [1550, 680], [850, 680]], dtype=np.int32)
+
+        cfg = {
+            "attack": {
+                "fast_deploy_enabled": True,
+                "max_deploy_dist_tier0_px": 600,
+                "use_super_wall_breakers": False,
+                "use_heroes": False,
+                "haste_per_breach": 0,
+                "verify_red_zone_bounce": False,
+                "boundary_detection_mode": "canonical_diamond",
+            }
+        }
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch("attack.deployment_strategy.get_detector", return_value=MagicMock(is_ready=lambda: True)), \
+             patch.object(strat, "_resolve_deploy_mask_for_screen", return_value=(None, None)), \
+             patch("time.sleep"):
+            deployed, _ = strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=[],
+                skip_spells=True,
+                precomputed_screen=screen,
+                precomputed_detections=targets,
+                precomputed_green=green_rect,
+                precomputed_red=red_rect,
+            )
+
+        self.assertEqual(deployed, 8)
+        dev.hold_burst.assert_called_once()
+        self.assertEqual(dev.hold_burst.call_args.kwargs.get("count"), 6)
+        self.assertEqual(dev.fast_tap.call_count, 2)
 
 
 if __name__ == "__main__":

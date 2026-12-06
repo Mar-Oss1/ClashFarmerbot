@@ -10,13 +10,13 @@
   },
   "loot_criteria": {
     "target_resource": "all",
-    "include_town_hall": false,
-    "min_gold": 800000,
-    "min_elixir": 800000,
+    "include_town_hall": true,
+    "min_gold": 700000,
+    "min_elixir": 700000,
     "min_dark_elixir": 7000,
     "min_loot": {
-      "gold": 800000,
-      "elixir": 800000,
+      "gold": 700000,
+      "elixir": 700000,
       "dark": 7000
     },
     "conditions_required": 2
@@ -49,8 +49,11 @@
   },
   "attack": {
     "target_resource": "all",
-    "include_town_hall": false,
+    "include_town_hall": true,
     "attack_strategy": "sneaky_farming",
+    "event_spam_mode": false,
+    "event_troop_template": "templates/events/christmas/yeti_nevado.png",
+    "event_spam_max_remaining_loot_pct": 0.2,
     "army_inventory": {
       "goblins": 96,
       "swb": 8,
@@ -111,6 +114,9 @@
     "deep_core_distance_px": 240,
     "jump_memory_radius_px": 90,
     "enable_full_cross_pan": false,
+    "min_goblins_for_flank": 8,
+    "max_deploy_dist_tier0_px": 200,
+    "max_deploy_dist_enclosed_px": 280,
     "deployment_mode": "structure_quota_deployment",
     "boundary_detection_mode": "deploy_zone_finder",
     "battle_duration_timeout_sec": 50,
@@ -119,14 +125,22 @@
     "early_exit_low_loot_elixir": 50000,
     "early_exit_low_loot_dark": 500,
     "early_exit_stall_sec": 4.0,
+    "verify_red_zone_mode": "first_per_zone",
+    "fast_deploy_enabled": true,
+    "fast_tap_hold_min_sec": 0.025,
+    "fast_tap_hold_max_sec": 0.045,
+    "hold_burst_base_sec": 0.45,
+    "hold_burst_jitter_px": 10,
+    "min_remaining_loot_for_flank_pan": 220000,
+    "skip_exterior_settle_min_loot": 1300000,
     "two_phase_sneaky_enabled": true,
-    "exterior_settle_sec": 5.0,
+    "exterior_settle_sec": 3.0,
     "core_entry_min_gold": 150000,
     "core_entry_min_elixir": 150000,
     "core_entry_min_dark": 1500,
     "goblins_exhausted_stall_sec": 5.5,
     "enable_dloot_exit": true,
-    "min_loot_rate_6s": 35000,
+    "min_loot_rate_6s": 55000,
     "goblin_exhausted_sat_threshold": 26.0,
     "south_rescue_enabled": true,
     "south_rescue_min_loot": 400000,
@@ -169,6 +183,7 @@
     "wall_endpoint_tol_px": 35.0,
     "wall_inset_px": 20,
     "jump_spell_radius_px": 90,
+    "jump_spell_duration_sec": 60,
     "pair_min_dist_px": 65,
     "pair_max_dist_px": 210,
     "max_jumps": 4,
@@ -250,8 +265,8 @@
     "between_sides_max_sec": 2.6,
     "hold_deploy_min_sec": 0.28,
     "hold_deploy_max_sec": 0.36,
-    "burst_tap_min_sec": 0.085,
-    "burst_tap_max_sec": 0.135
+    "burst_tap_min_sec": 0.02,
+    "burst_tap_max_sec": 0.04
   },
   "rois": {
     "enemy_loot": {
@@ -328,7 +343,10 @@
   "camera": {
     "safe_origin_x": 1200,
     "safe_origin_y": 540,
-    "settle_wait": 0.25
+    "settle_wait": 0.25,
+    "use_frame_settle_check": false,
+    "pan_settle_min_sec": 0.28,
+    "pan_settle_max_sec": 0.42
   },
   "debug": {
     "search_only": false,
@@ -350,7 +368,8 @@
     "duration_min_range": [
       3,
       8
-    ]
+    ],
+    "hourly_break_minutes": 0
   },
   "circuit_breaker": {
     "max_consecutive_failures": 3,

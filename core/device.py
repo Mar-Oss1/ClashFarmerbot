@@ -150,6 +150,71 @@ class Device:
         """Alias explícito para tocar sin jitter ni humanización."""
         return self.tap(x, y, humanize=False)
 
+    def fast_tap(self, x: int | float, y: int | float, humanize: bool = False):
+        """
+        Toque rápido por `touch.down` -> sleep(25-45ms) -> `touch.up`, evitando el `waitForIdle`
+        de `d.click()`. Hace fallback automático a `tap()` en mocks o ante error.
+        """
+        tx, ty = int(x), int(y)
+        if humanize:
+            tx, ty = HumanBehavior.jitter_point(tx, ty)
+        if getattr(self, "is_mock", False) or self.d is None:
+            return self.tap(tx, ty, humanize=False)
+
+        atk_cfg = SETTINGS.get("attack", {}) if isinstance(SETTINGS, dict) else {}
+        lo = float(atk_cfg.get("fast_tap_hold_min_sec", 0.025))
+        hi = float(atk_cfg.get("fast_tap_hold_max_sec", 0.045))
+        hold_sec = random.uniform(max(0.01, lo), max(lo, hi))
+        try:
+            self.d.touch.down(tx, ty)
+            time.sleep(hold_sec)
+            self.d.touch.up(tx, ty)
+        except Exception as e:
+            log.debug("fast_tap fallback a tap(%d, %d): %s", tx, ty, e)
+            self.tap(tx, ty, humanize=False)
+
+    def hold_burst(self, x: int | float, y: int | float, count: int = 6, duration: float | None = None):
+        """
+        Despliegue en ráfaga continua (`touch.down` + 1-2 micro-movimientos de 6-10px + `touch.up`)
+        para cuotas >= 4 (almacenes/TH), con fallback a taps secuenciales en mocks o error.
+        """
+        tx, ty = int(x), int(y)
+        n = max(1, int(count))
+        if getattr(self, "is_mock", False) or self.d is None:
+            for _ in range(n):
+                self.tap(tx, ty, humanize=False)
+            return
+
+        atk_cfg = SETTINGS.get("attack", {}) if isinstance(SETTINGS, dict) else {}
+        base_sec = float(atk_cfg.get("hold_burst_base_sec", 0.45))
+        max_jit = max(6, int(atk_cfg.get("hold_burst_jitter_px", 10)))
+        if duration is not None:
+            total_sec = max(0.10, float(duration))
+        else:
+            scaled = base_sec * max(0.75, min(1.35, n / 6.0))
+            total_sec = HumanBehavior.jitter_delay(scaled, spread=0.08, min_sec=0.25)
+
+        moves = 2 if n >= 5 else 1
+        step_sec = total_sec / float(moves + 1)
+        cur_x, cur_y = tx, ty
+        try:
+            self.d.touch.down(cur_x, cur_y)
+            try:
+                time.sleep(step_sec)
+                for _ in range(moves):
+                    dx = random.choice((-1, 1)) * random.randint(6, max_jit)
+                    dy = random.choice((-1, 1)) * random.randint(6, max_jit)
+                    cur_x = max(0, cur_x + dx)
+                    cur_y = max(0, cur_y + dy)
+                    self.d.touch.move(cur_x, cur_y)
+                    time.sleep(step_sec)
+            finally:
+                self.d.touch.up(cur_x, cur_y)
+        except Exception as e:
+            log.debug("hold_burst fallback a taps(%d, %d): %s", tx, ty, e)
+            for _ in range(n):
+                self.tap(tx, ty, humanize=False)
+
     def press_back(self):
         """Envía el evento de botón Atrás por ADB con reintentos y reconexión."""
         for intento in range(_MAX_RECONNECT):
@@ -353,11 +418,27 @@ class Device:
 
     def zoom_out(self):
         """
-        Ejecuta zoom out completo obligatorio centrado en la pantalla (percent=85, steps=35).
-        Mantiene los dedos dentro de la zona segura alejada del notch (94px) y bordes de navegación,
-        asegurando tope máximo de alejamiento con doble pinch suave.
+        Ejecuta zoom out completo centrado en la zona segura.
+        Con `camera.use_frame_settle_check=false` usa un único `pinch_in` amplio (percent=90, steps=40)
+        seguido de un settle corto con jitter humano, evitando el segundo pinch y el bucle de capturas.
         """
+        cam_cfg = SETTINGS.get("camera", {}) if isinstance(SETTINGS, dict) else {}
+        use_settle_check = bool(cam_cfg.get("use_frame_settle_check", False))
         log.info("🔍 Ejecutando Zoom Out centrado en zona segura...")
+        if not use_settle_check:
+            try:
+                self.d.pinch_in(percent=90, steps=40)
+            except Exception:
+                try:
+                    self.d().pinch_in(percent=90, steps=40)
+                except Exception as e2:
+                    log.warning("Pinch_in global falló (%s).", e2)
+            lo = float(cam_cfg.get("pan_settle_min_sec", 0.28))
+            hi = float(cam_cfg.get("pan_settle_max_sec", 0.42))
+            HumanBehavior.sleep_range(lo, max(lo, hi))
+            log.info("🔍 Zoom Out finalizado (settle ágil).")
+            return
+
         try:
             self.d.pinch_in(percent=85, steps=35)
         except Exception:

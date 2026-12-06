@@ -78,7 +78,9 @@ class ClashStateMachine:
         # Pausas humanas entre ataques (solo en MAIN_VILLAGE)
         self.breaks_taken: int = 0
         self._next_break_ts: float = 0.0
+        self._next_hourly_break_ts: float = 0.0
         self._schedule_next_break()
+        self._schedule_next_hourly_break()
 
         # Fallbacks / pausa segura de Circuit Breaker
         self._yolo_fallback_active: bool = False
@@ -166,7 +168,7 @@ class ClashStateMachine:
                 log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea...", match_ret[1], match_ret[2])
                 self.circuit_breaker.record_success("return_home")
                 self.device.tap(match_ret[1], match_ret[2], humanize=False)
-                time.sleep(2.5)
+                time.sleep(1.0)
                 return True
             time.sleep(0.3)
 
@@ -182,7 +184,7 @@ class ClashStateMachine:
         cached_ret = self.ui_cache.get_pos("return_home_btn", self.device.width, self.device.height)
         log.info("🎯 Pulsando Return Home usando UI Cache en %s...", cached_ret)
         self.device.tap(cached_ret[0], cached_ret[1], humanize=False)
-        time.sleep(2.5)
+        time.sleep(1.0)
         if tripped:
             self._activate_safe_pause("circuit_breaker_return_home")
         return True
@@ -215,7 +217,7 @@ class ClashStateMachine:
             log.info("🎯 Botón Return Home detectado en (%d, %d). Volviendo a la aldea al instante...", match_ret[1], match_ret[2])
             self.circuit_breaker.record_success("return_home")
             self.device.tap(match_ret[1], match_ret[2], humanize=False)
-            time.sleep(2.5)
+            time.sleep(1.0)
             return
 
         if not allow_surrender:
@@ -238,7 +240,7 @@ class ClashStateMachine:
                     self.circuit_breaker.record_success("return_home")
                     HumanBehavior.reaction_delay()
                     self.device.tap(match_ret[1], match_ret[2])
-                    time.sleep(3.5)
+                    time.sleep(1.2)
                     return
                 time.sleep(0.30)
 
@@ -306,7 +308,6 @@ class ClashStateMachine:
                 save_debug_image_async(
                     build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
                     s_ret,
-                    sync=True,
                 )
                 self.device.tap(match_reward[1], match_reward[2], humanize=False)
                 time.sleep(2.0)
@@ -324,17 +325,15 @@ class ClashStateMachine:
                 save_debug_image_async(
                     build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
                     s_ret,
-                    sync=True,
                 )
                 self.device.tap(match_ret[1], match_ret[2], humanize=False)
-                time.sleep(2.5)
+                time.sleep(1.0)
                 return
 
             if (time.monotonic() - t_ret >= 3.0) and not saved_return_event and s_ret is not None:
                 save_debug_image_async(
                     build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
                     s_ret,
-                    sync=True,
                 )
                 saved_return_event = True
 
@@ -348,12 +347,11 @@ class ClashStateMachine:
         save_debug_image_async(
             build_dated_capture_path("return_home_screen_event.png", base_dir=self._resolve_project_path("logs/runs")),
             s_final,
-            sync=True,
         )
         cached_ret = self.ui_cache.get_pos("return_home_btn", self.device.width, self.device.height)
         log.info("🎯 Pulsando Return Home usando UI Cache en %s...", cached_ret)
         self.device.tap(cached_ret[0], cached_ret[1], humanize=False)
-        time.sleep(2.5)
+        time.sleep(1.0)
         if tripped:
             self._activate_safe_pause("circuit_breaker_return_home")
 
@@ -425,6 +423,38 @@ class ClashStateMachine:
         self._next_break_ts = base + interval_sec
         return self._next_break_ts
 
+    def _schedule_next_hourly_break(self, now: float | None = None) -> float:
+        base = float(now if now is not None else time.monotonic())
+        self._next_hourly_break_ts = base + 3600.0
+        return self._next_hourly_break_ts
+
+    def _resolve_hourly_break_minutes(self, cfg: dict) -> float | None:
+        raw = cfg.get("hourly_break_minutes")
+        if raw is None and self._human_breaks_override is None and isinstance(SETTINGS, dict):
+            raw = SETTINGS.get("hourly_break_minutes")
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)):
+            if not raw:
+                return None
+            lo = float(raw[0])
+            hi = float(raw[1]) if len(raw) >= 2 else lo
+            if hi < lo:
+                hi = lo
+            if hi <= 0:
+                return None
+            return random.uniform(max(0.0, lo), hi)
+        val = float(raw)
+        return val if val > 0 else None
+
+    def _sleep_break_seconds(self, dur_sec: float) -> float:
+        slept = 0.0
+        while slept < dur_sec and not self._stop_requested:
+            step = min(1.0, dur_sec - slept)
+            time.sleep(step)
+            slept += step
+        return slept
+
     def maybe_take_human_break(self, now: float | None = None) -> bool:
         """
         Ejecuta una pausa humana únicamente en aldea principal (MAIN_VILLAGE) entre ataques.
@@ -437,6 +467,17 @@ class ClashStateMachine:
             return False
 
         cur_now = float(now if now is not None else time.monotonic())
+
+        hourly_min = self._resolve_hourly_break_minutes(cfg)
+        if hourly_min is not None and cur_now >= self._next_hourly_break_ts:
+            dur_sec = hourly_min * 60.0
+            log.info("☕ Descanso horario programado (%.1f min) tras 1h de farmeo en aldea principal...", dur_sec / 60.0)
+            slept = self._sleep_break_seconds(dur_sec)
+            self.breaks_taken += 1
+            self._schedule_next_hourly_break(now=cur_now + slept)
+            self._schedule_next_break(now=cur_now + slept)
+            return True
+
         if cur_now < self._next_break_ts:
             return False
 
@@ -448,11 +489,7 @@ class ClashStateMachine:
         dur_sec = random.uniform(max(0.0, lo_min) * 60.0, max(0.0, hi_min) * 60.0)
 
         log.info("☕ Pausa humana programada (%.1f min) en aldea principal...", dur_sec / 60.0)
-        slept = 0.0
-        while slept < dur_sec and not self._stop_requested:
-            step = min(1.0, dur_sec - slept)
-            time.sleep(step)
-            slept += step
+        slept = self._sleep_break_seconds(dur_sec)
 
         self.breaks_taken += 1
         self._schedule_next_break(now=cur_now + slept)
@@ -554,6 +591,7 @@ class ClashStateMachine:
         self.last_stop_reason = None
         self._safe_pause_active = False
         self._schedule_next_break()
+        self._schedule_next_hourly_break()
         self._session_id = self.telemetry.start_session(start_ts=self.ledger.start_time)
 
         try:
@@ -578,8 +616,8 @@ class ClashStateMachine:
                         break
 
                 try:
-                    # No procesar popups genericos si estamos en pleno ataque
-                    if self.state not in (BotState.ATTACKING, BotState.WAITING_BATTLE_END):
+                    # Solo procesar popups genéricos en aldea/recuperación (evita capturas redundantes en matchmaking/combate)
+                    if self.state in (BotState.ENSURE_GAME_READY, BotState.MAIN_VILLAGE, BotState.ERROR_RECOVERY):
                         if self.proc_mgr.handle_popup():
                             continue
                     self._tick()
@@ -751,17 +789,13 @@ class ClashStateMachine:
                     return
                 self.state = BotState.ERROR_RECOVERY
         elif self.state == BotState.EVALUATING_LOOT:
-            # Lectura estable con banco de escalas
+            # Lectura estable con banco de escalas (reutilizando captura inicial)
             screen = self.device.screenshot()
             self.active_army_type = self.army.detect_active_army_type(screen)
-            loot = self.reader.read_enemy_loot_stable(self.device.screenshot)
+            loot = self.reader.read_enemy_loot_stable(self.device.screenshot, initial_screen=screen)
 
-            # Criterios dinámicos según el tipo de ejército activo
-            if self.active_army_type == "edrag_rush":
-                edrag_crit = SETTINGS.get("attack", {}).get("edrag_rush", {}).get("loot_criteria")
-                meets = self.reader.meets_attack_criteria(loot, criteria_override=edrag_crit)
-            else:
-                meets = self.reader.meets_attack_criteria(loot)
+            # Ambos modos (sneaky_farming y edrag_rush / evento) usan los criterios configurados en loot_criteria (GUI)
+            meets = self.reader.meets_attack_criteria(loot)
 
             if loot is not None and meets:
                 if getattr(config, "SEARCH_ONLY", False):
@@ -798,6 +832,7 @@ class ClashStateMachine:
                 self.deployer._exterior_only_exit = False
                 self.deployer._dloot_early_exit = False
                 self.deployer._early_exit_reason = ""
+                self.deployer._offered_loot = self._attack_offered_loot
                 success = self.deployer.execute_attack()
                 if getattr(self.deployer, "_exterior_only_exit", False):
                     self._attack_end_reason = (
@@ -875,6 +910,15 @@ class ClashStateMachine:
                 early_exit_triggered = False
                 edrag_end_reason = "timeout"
                 atk_cfg = SETTINGS.get("attack", {})
+                event_spam_mode = bool(atk_cfg.get("event_spam_mode", False))
+                max_rem_pct = float(atk_cfg.get("event_spam_max_remaining_loot_pct", 0.20))
+                initial_ge: int | None = None
+                if isinstance(self._attack_offered_loot, dict):
+                    g0 = self._attack_offered_loot.get("gold")
+                    e0 = self._attack_offered_loot.get("elixir")
+                    if g0 is not None and e0 is not None and (int(g0) + int(e0)) > 0:
+                        initial_ge = int(g0) + int(e0)
+                event_loot_streak = 0
                 low_g = int(edrag_cfg.get("early_exit_low_loot_gold", atk_cfg.get("early_exit_low_loot_gold", 50000)))
                 low_e = int(edrag_cfg.get("early_exit_low_loot_elixir", atk_cfg.get("early_exit_low_loot_elixir", 50000)))
                 low_d = int(edrag_cfg.get("early_exit_low_loot_dark", atk_cfg.get("early_exit_low_loot_dark", 500)))
@@ -905,8 +949,8 @@ class ClashStateMachine:
                                 last_damage = pct
                                 last_damage_increase_time = now
 
-                            # 🎯 CONDICIÓN 1: Meta del 70% de destrucción alcanzada -> Rendición inmediata al toque
-                            if pct >= target_destruction_pct:
+                            # 🎯 CONDICIÓN 1: Meta del 70% de destrucción alcanzada -> Rendición inmediata al toque (desactivada en event_spam_mode)
+                            if not event_spam_mode and pct >= target_destruction_pct:
                                 log.info(
                                     "⚡ META ALCANZADA: %d%% de destrucción (>= %d%%) tras %.1fs — ejecutando rendición ultrarrápida!",
                                     pct, target_destruction_pct, elapsed
@@ -915,11 +959,41 @@ class ClashStateMachine:
                                 edrag_end_reason = "target_destruction"
                                 break
 
+                        # Caché de lectura OCR de botín por frame para evitar doble llamada en la misma iteración
+                        loot_frame = None
+                        loot_frame_read = False
+
+                        # 🎯 CONDICIÓN EVENTO: Botín restante <= event_spam_max_remaining_loot_pct del inicial durante 2 lecturas OCR consecutivas
+                        if event_spam_mode and initial_ge is not None:
+                            try:
+                                loot_frame = self.reader.read_enemy_loot(screen)
+                                loot_frame_read = True
+                                if (
+                                    isinstance(loot_frame, dict)
+                                    and loot_frame.get("gold") is not None
+                                    and loot_frame.get("elixir") is not None
+                                ):
+                                    rem_ge = int(loot_frame["gold"]) + int(loot_frame["elixir"])
+                                    if rem_ge <= initial_ge * max_rem_pct:
+                                        event_loot_streak += 1
+                                        if event_loot_streak >= 2:
+                                            log.info(
+                                                "🎄⚡ Botín restante <= %.0f%% (%d/%d) en 2 lecturas consecutivas — cerrando batalla.",
+                                                max_rem_pct * 100.0, rem_ge, initial_ge,
+                                            )
+                                            early_exit_triggered = True
+                                            edrag_end_reason = "event_loot_threshold"
+                                            break
+                                    else:
+                                        event_loot_streak = 0
+                            except Exception:
+                                pass
+
                         # 🎯 CONDICIÓN 1B: Botín restante bajo + destrucción estancada >= early_exit_stall_sec
                         if (now - last_damage_increase_time) >= low_stall_sec:
                             try:
                                 from attack.deployment_strategy import is_loot_below_thresholds
-                                loot_now = self.reader.read_enemy_loot(screen)
+                                loot_now = loot_frame if loot_frame_read else self.reader.read_enemy_loot(screen)
                                 if is_loot_below_thresholds(loot_now, low_g, low_e, low_d):
                                     log.info(
                                         "⚡ Botín restante bajo (%s) y destrucción estancada %.1fs — cierre anticipado (low_loot_stalled).",
@@ -972,6 +1046,8 @@ class ClashStateMachine:
                 goblins_exhausted_stall_sec = float(atk_cfg.get("goblins_exhausted_stall_sec", 5.5))
                 enable_dloot_exit = bool(atk_cfg.get("enable_dloot_exit", False))
                 min_loot_rate_6s = int(atk_cfg.get("min_loot_rate_6s", 35000))
+                dloot_min_elapsed = float(atk_cfg.get("dloot_exit_min_elapsed_sec", 5.0))
+                last_snap_sneaky = -6.0
                 goblins_exhausted = bool(
                     self.deployer.are_goblins_exhausted()
                     if hasattr(self.deployer, "are_goblins_exhausted")
@@ -1004,14 +1080,16 @@ class ClashStateMachine:
                     now = time.monotonic()
                     elapsed = now - t0
                     if screen is not None:
-                        cur_atk = self.ledger.attacks_completed + 1
-                        save_debug_image_async(
-                            build_dated_capture_path(
-                                f"battle_progress_atk{cur_atk}.png",
-                                base_dir=self._resolve_project_path("logs/runs"),
-                            ),
-                            screen,
-                        )
+                        if elapsed - last_snap_sneaky >= 6.0:
+                            last_snap_sneaky = elapsed
+                            cur_atk = self.ledger.attacks_completed + 1
+                            save_debug_image_async(
+                                build_dated_capture_path(
+                                    f"battle_progress_atk{cur_atk}.png",
+                                    base_dir=self._resolve_project_path("logs/runs"),
+                                ),
+                                screen,
+                            )
                         try:
                             pct = self.damage_reader.read_destruction_percentage(screen)
                             if pct is not None and (last_damage is None or pct > last_damage):
@@ -1062,7 +1140,7 @@ class ClashStateMachine:
                                     loot_ge_window.append((now, combined_ge))
                                     while len(loot_ge_window) > 1 and (now - loot_ge_window[1][0]) >= 6.0:
                                         loot_ge_window.pop(0)
-                                    if elapsed >= 15.0 and (now - loot_ge_window[0][0]) >= 5.5:
+                                    if elapsed >= dloot_min_elapsed and (now - loot_ge_window[0][0]) >= 5.5:
                                         delta_loot = loot_ge_window[0][1] - combined_ge
                                         if delta_loot < min_loot_rate_6s:
                                             time_saved = max(0.0, float(wait_sec) - elapsed)
@@ -1129,16 +1207,39 @@ class ClashStateMachine:
         elif self.state == BotState.COLLECTING_LOOT:
             log.info("📊 Evaluando recursos tras el ataque en la aldea principal...")
             # Esperar a que la aldea principal esté completamente cargada (aparición del botón Attack)
+            # con fallback a handle_popup() tras 3.5s por si aparece un cofre o Star Bonus al volver.
+            screen = None
+            popup_checked = False
             t_wait = time.monotonic()
             while time.monotonic() - t_wait < 10.0:
-                screen = self.device.screenshot()
-                if self.vision.find_any(screen, self.tpl_attack_btns, threshold=0.74, zona="ESQUINA_INF_IZQ"):
+                cand = self.device.screenshot()
+                if self.vision.find_any(cand, self.tpl_attack_btns, threshold=0.74, zona="ESQUINA_INF_IZQ"):
+                    screen = cand
                     break
-                time.sleep(1.0)
+                if not popup_checked and (time.monotonic() - t_wait) >= 3.5:
+                    popup_checked = True
+                    if self.proc_mgr.handle_popup(screenshot=cand):
+                        log.info("🎁 Popup/cofre cerrado en COLLECTING_LOOT; revalidando aldea principal...")
+                        continue
+                time.sleep(0.35)
 
-            # Tomar captura de la aldea principal y leer los recursos propios
+            # Esperar 0.7s tras detectar attack_btn para que termine la animación de la aldea y tomar captura limpia
+            if screen is not None:
+                time.sleep(0.7)
             screen = self.device.screenshot()
             post_rss = self.reader.read_own_resources(screen)
+
+            # Guard anti-glitch: si lee valores absurdos (< 1000) cuando el saldo previo era alto, reintentar 1 vez tras 0.8s
+            prev_rss = getattr(self.ledger, "rss_current", None) or {}
+            if (
+                (post_rss.get("gold", 0) < 1000 and prev_rss.get("gold", 0) >= 10000)
+                or (post_rss.get("elixir", 0) < 1000 and prev_rss.get("elixir", 0) >= 10000)
+            ):
+                log.warning("⚠️ Lectura anómala en COLLECTING_LOOT (%s vs previo %s); reintentando tras 0.8s...", post_rss, prev_rss)
+                time.sleep(0.8)
+                screen = self.device.screenshot()
+                post_rss = self.reader.read_own_resources(screen)
+
             gain = self.ledger.record_post_attack(post_rss)
             self._record_attack_telemetry(loot_gain=gain)
             self.state = BotState.MAIN_VILLAGE

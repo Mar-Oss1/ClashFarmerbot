@@ -555,5 +555,86 @@ class TestJumpPlannerIntegration(unittest.TestCase):
         self.assertEqual(jumps, [])
 
 
+class TestActiveJumpsSpatialMemory(unittest.TestCase):
+    """Pruebas unitarias para memoria espacial `_active_jumps` entre CENTRO y flancos."""
+
+    def test_active_jump_projection_and_duplicate_prevention(self):
+        mock_dev = MagicMock()
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        strat = DeploymentStrategy(mock_dev, MagicMock(), MagicMock())
+        strat._troop_inventory = {"goblins": 50, "swb": 0, "jump": 2, "haste": 0}
+        strat._ensure_spell_selected = MagicMock(return_value=True)
+
+        # Salto lanzado en CENTRO en (1469, 422); en NORTE shift=(0, -290) -> proyectado (1469, 712)
+        strat._register_active_jump(1469, 422, zone_name="CENTRO", radius_px=90.0)
+        projected = strat._get_projected_active_jumps(zone_name="NORTE", shift_from_center=(0, -290))
+        self.assertEqual(len(projected), 1)
+        self.assertEqual(projected[0][:2], (1469, 712))
+
+        # Intento de lanzar Salto en NORTE cerca de (1470, 712) debe bloquearse como duplicado
+        th = Detection("town_hall", 0.95, (1430, 670, 1510, 750), (1470, 710))
+        green_rect = np.array([[400, 150], [2000, 150], [2000, 820], [400, 820]], dtype=np.int32)
+        strat._deploy_flank_spells(
+            screen=np.zeros((1080, 2400, 3), dtype=np.uint8),
+            zone_name="NORTE",
+            reachable_targets=[(th, (1470, 500))],
+            green_contour=green_rect,
+            safe_y_min=140,
+            safe_y_max=750,
+            projected_active_jumps=projected,
+            shift_from_center=(0, -290),
+        )
+        mock_dev.tap.assert_not_called()
+        self.assertEqual(strat._troop_inventory["jump"], 2)
+
+        # Registrar Salto lanzado en flanco (1470, 712) con shift=(0, -290) debe guardarse en CENTRO como (1470, 422)
+        strat._register_active_jump(1470, 712, zone_name="NORTE", shift_from_center=(0, -290), radius_px=90.0)
+        self.assertEqual((strat._active_jumps[-1]["x_center"], strat._active_jumps[-1]["y_center"]), (1470.0, 422.0))
+
+    def test_active_jump_opens_wall_mask_when_jump_inventory_is_zero(self):
+        mock_dev = MagicMock()
+        mock_dev.width = 2400
+        mock_dev.height = 1080
+        strat = DeploymentStrategy(mock_dev, MagicMock(), MagicMock())
+        strat._troop_inventory = {"goblins": 50, "swb": 0, "jump": 0, "haste": 0}
+
+        # Crear wall_mask con compartimento cerrado alrededor del TH (600, 400)
+        clean_mask = np.zeros((1080, 2400), dtype=np.uint8)
+        clean_mask[200:600, 450:800] = 255  # borde más cercano en x=449 (dist=151px < 200px)
+        wall_mask = np.zeros((1080, 2400), dtype=np.uint8)
+        wall_mask[320:480, 495:510] = 255  # muro izquierdo
+        wall_mask[320:480, 690:705] = 255  # muro derecho
+        wall_mask[320:335, 495:705] = 255  # muro superior
+        wall_mask[465:480, 495:705] = 255  # muro inferior
+        wall_mask[650:800, 1200:1350] = 255  # muro lejano para mantener wall_mask no vacía
+
+        th = Detection("town_hall", 0.95, (570, 370, 630, 430), (600, 400))
+
+        # Sin salto activo, el muro bloquea (tier >= 1)
+        res_closed, map_closed = strat._classify_zone_accessibility(
+            screen=np.zeros((1080, 2400, 3), dtype=np.uint8),
+            detections=[th],
+            clean_mask=clean_mask,
+            zone_name="NORTE",
+            precomputed_wall_mask=wall_mask,
+            projected_active_jumps=[],
+        )
+        self.assertIsNotNone(res_closed)
+        self.assertGreaterEqual(map_closed[id(th)].tier, 1)
+
+        # Con salto activo proyectado sobre el muro (502, 400) y jump==0, limpia 0.85*90px y queda Tier 0
+        res_open, map_open = strat._classify_zone_accessibility(
+            screen=np.zeros((1080, 2400, 3), dtype=np.uint8),
+            detections=[th],
+            clean_mask=clean_mask,
+            zone_name="NORTE",
+            precomputed_wall_mask=wall_mask,
+            projected_active_jumps=[(502, 400, 90.0)],
+        )
+        self.assertIsNotNone(res_open)
+        self.assertEqual(map_open[id(th)].tier, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

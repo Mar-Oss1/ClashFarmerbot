@@ -973,6 +973,7 @@ class DeploymentStrategy:
         self._opened_breaches: set[tuple[int, int]] = set()
         self._opened_wall_breaches: list[tuple[int, int]] = []
         self._used_jump_points: list[tuple[int, int]] = []
+        self._active_jumps: list[dict[str, float]] = []
         self._cast_spells_log: list[tuple[str, int, int]] = []
         self._tier_counts_summary: dict[int, int] = {0: 0, 1: 0, 2: 0}
         self._loot_ge_window: list[tuple[float, int]] = []
@@ -1037,6 +1038,77 @@ class DeploymentStrategy:
             self._cast_spells_log = []
         self._cast_spells_log.append((spell_type, int(x), int(y)))
 
+    def _register_active_jump(
+        self,
+        x: float,
+        y: float,
+        zone_name: str = "CENTRO",
+        shift_from_center: tuple[int, int] | None = None,
+        radius_px: float | None = None,
+    ) -> None:
+        """Registra un Salto activo en coordenadas de CENTRO con expiración configurable."""
+        if not hasattr(self, "_active_jumps") or self._active_jumps is None:
+            self._active_jumps = []
+        atk_cfg = SETTINGS.get("attack", {}) if isinstance(SETTINGS, dict) else {}
+        dur = float(atk_cfg.get("jump_spell_duration_sec", 60.0))
+        rad = float(radius_px if radius_px is not None else atk_cfg.get("jump_spell_radius_px", 90.0))
+        zone_key = (zone_name or "CENTRO").strip().upper()
+        if zone_key != "CENTRO" and shift_from_center is not None:
+            dx, dy = shift_from_center
+            x_center = float(x) + float(dx)
+            y_center = float(y) + float(dy)
+        else:
+            x_center = float(x)
+            y_center = float(y)
+        self._active_jumps.append({
+            "x_center": x_center,
+            "y_center": y_center,
+            "radius_px": rad,
+            "expires_at": time.monotonic() + dur,
+        })
+
+    def _get_projected_active_jumps(
+        self,
+        zone_name: str = "CENTRO",
+        shift_from_center: tuple[int, int] | None = None,
+        now: float | None = None,
+    ) -> list[tuple[int, int, float]]:
+        """Proyecta los Saltos activos no expirados a coordenadas del viewport actual."""
+        cur_now = float(now if now is not None else time.monotonic())
+        active = [
+            e for e in getattr(self, "_active_jumps", [])
+            if float(e.get("expires_at", 0.0)) > cur_now
+        ]
+        if not active:
+            return []
+        zone_key = (zone_name or "CENTRO").strip().upper()
+        if zone_key == "CENTRO":
+            return [
+                (int(round(e["x_center"])), int(round(e["y_center"])), float(e["radius_px"]))
+                for e in active
+            ]
+        if shift_from_center is None:
+            return []
+        dx, dy = shift_from_center
+        projected: list[tuple[int, int, float]] = []
+        for e in active:
+            px, py = self._translate_point_by_shift((e["x_center"], e["y_center"]), dx, dy)
+            projected.append((px, py, float(e["radius_px"])))
+        return projected
+
+    @staticmethod
+    def _has_projected_active_jump_near(
+        pt: tuple[float, float],
+        projected_jumps: list[tuple[int, int, float]],
+        factor: float = 1.2,
+    ) -> bool:
+        """Retorna True si `pt` está dentro de `factor * radius_px` de algún Salto activo proyectado."""
+        px, py = float(pt[0]), float(pt[1])
+        return any(
+            math.hypot(px - jx, py - jy) <= factor * float(rad)
+            for jx, jy, rad in projected_jumps
+        )
+
     def _classify_zone_accessibility(
         self,
         screen: np.ndarray | None,
@@ -1044,6 +1116,8 @@ class DeploymentStrategy:
         clean_mask: np.ndarray | None,
         zone_name: str,
         precomputed_wall_mask: np.ndarray | None = None,
+        skip_wall_seg: bool = False,
+        projected_active_jumps: list[tuple[int, int, float]] | None = None,
     ) -> tuple[Any, dict[int, Any]]:
         """
         Ejecuta `classify_targets()` de vision/accessibility.py sobre las detecciones de la vista.
@@ -1060,6 +1134,8 @@ class DeploymentStrategy:
 
             wall_mask = precomputed_wall_mask
             if wall_mask is None:
+                if skip_wall_seg:
+                    return None, {}
                 if not isinstance(screen, np.ndarray) or screen.size == 0:
                     return None, {}
                 from vision.wall_seg_detector import get_wall_seg_detector
@@ -1070,9 +1146,16 @@ class DeploymentStrategy:
                 wall_mask = seg_det.predict_mask(
                     screen, detections=detections, deploy_zone_mask=clean_mask
                 )
+            self._last_zone_wall_mask = wall_mask
 
             if not isinstance(wall_mask, np.ndarray) or wall_mask.shape[:2] != deploy_mask.shape[:2]:
                 return None, {}
+
+            if projected_active_jumps:
+                wall_mask = wall_mask.copy()
+                for jx, jy, rad in projected_active_jumps:
+                    clear_r = max(1, int(round(0.85 * float(rad))))
+                    cv2.circle(wall_mask, (int(jx), int(jy)), clear_r, 0, -1)
 
             res = classify_targets(detections, deploy_mask=deploy_mask, wall_mask=wall_mask)
             if res.wall_mask_empty:
@@ -1152,10 +1235,17 @@ class DeploymentStrategy:
             "tier_counts": tiers,
         }
 
-    def _check_interzone_dloot_exit(self, zone_label: str, screen: np.ndarray | None = None) -> bool:
+    def _check_interzone_dloot_exit(
+        self,
+        zone_label: str,
+        screen: np.ndarray | None = None,
+        has_pending_flanks: bool = False,
+    ) -> bool:
         """
-        Evalúa la tasa marginal de botín (`delta_loot` en ventana móvil de 6s) al terminar
-        una zona/paneo para cortar ataques muertos antes de quemar todo el ejército.
+        Evalúa si conviene cortar entre zonas/flancos.
+        Si aún quedan flancos pendientes elegibles y duendes disponibles (>= 10),
+        NO aborta por tasa dLoot/6s baja; solo corta si el botín restante absoluto
+        ya es bajo (< min_remaining_loot_for_flank_pan o <= 20% del inicial) o sin duendes.
         """
         atk_cfg = SETTINGS.get("attack", {})
         if not bool(atk_cfg.get("enable_dloot_exit", False)):
@@ -1186,11 +1276,33 @@ class DeploymentStrategy:
             self._battle_start_ts = start_ts
 
         combined_ge = int(loot["gold"]) + int(loot["elixir"])
+        self._last_known_loot_ge = combined_ge
         if not hasattr(self, "_loot_ge_window") or self._loot_ge_window is None:
             self._loot_ge_window = []
         self._loot_ge_window.append((now, combined_ge))
         while len(self._loot_ge_window) > 1 and (now - self._loot_ge_window[1][0]) >= 6.0:
             self._loot_ge_window.pop(0)
+
+        goblins_rem = int(self._troop_inventory.get("goblins", 0))
+        min_rem_flank = int(atk_cfg.get("min_remaining_loot_for_flank_pan", 220000))
+        offered = getattr(self, "_offered_loot", None)
+        offered_ge = (
+            int(offered.get("gold") or 0) + int(offered.get("elixir") or 0)
+            if isinstance(offered, dict)
+            else 0
+        )
+        low_abs_loot = (combined_ge < min_rem_flank) or (offered_ge > 0 and combined_ge <= offered_ge * 0.20)
+        if goblins_rem <= 0 or low_abs_loot:
+            log.info(
+                "⚡ [%s] Corte anticipado entre zonas (botín=%d, goblins=%d, umbral=%d) — low_loot_rate_exit.",
+                zone_label, combined_ge, goblins_rem, min_rem_flank,
+            )
+            self._dloot_early_exit = True
+            self._early_exit_reason = "low_loot_rate_exit"
+            return True
+
+        if has_pending_flanks and goblins_rem >= 10:
+            return False
 
         elapsed = now - float(start_ts)
         min_rate = int(atk_cfg.get("min_loot_rate_6s", 35000))
@@ -1302,13 +1414,13 @@ class DeploymentStrategy:
                 pos = self._battle_slots.jump
                 log.info("✨ Hechizo de Salto (Verde) detectado en la barra en %s (pre-escaneo). Seleccionando...", pos)
                 self.device.tap(*pos)
-                time.sleep(0.4)
+                HumanBehavior.sleep_jittered(0.16, spread=0.20)
                 return True
             elif spell_type == "haste" and self._battle_slots.haste:
                 pos = self._battle_slots.haste
                 log.info("✨ Hechizo de Aceleración (Rosado) detectado en la barra en %s (pre-escaneo). Seleccionando...", pos)
                 self.device.tap(*pos)
-                time.sleep(0.4)
+                HumanBehavior.sleep_jittered(0.16, spread=0.20)
                 return True
 
         screen = self.device.screenshot()
@@ -1324,7 +1436,7 @@ class DeploymentStrategy:
         if pos:
             log.info("✨ %s detectado en la barra en %s. Seleccionando...", name, pos)
             self.device.tap(*pos)
-            time.sleep(0.4)
+            HumanBehavior.sleep_jittered(0.16, spread=0.20)
             return True
 
         log.debug("ℹ️ %s no disponible o ya agotado en la barra.", name)
@@ -1402,11 +1514,11 @@ class DeploymentStrategy:
         safe_bounds = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
         hero_drop_history: list[tuple[int, int]] = []
 
-        # 1. Despliegue de cada héroe en el punto de drop con separación mínima y jitter leve
+        # 1. Despliegue secuencial confiable de cada héroe en el punto de drop
         for hero_id, slot_pos in heroes.items():
             log.info("  🛡️ Seleccionando héroe %s en %s...", hero_id.upper(), slot_pos)
             self.device.tap(*slot_pos)
-            HumanBehavior.sleep_jittered(0.12, spread=0.20)
+            HumanBehavior.sleep_jittered(0.10, spread=0.20)
             hx, hy = HumanBehavior.enforce_min_separation(
                 (drop_x, drop_y),
                 previous_points=hero_drop_history,
@@ -1417,7 +1529,7 @@ class DeploymentStrategy:
             self._raw_click(hx, hy)
             hero_drop_history.append((hx, hy))
             deployed_heroes.append((hero_id, slot_pos))
-            HumanBehavior.sleep_jittered(0.15, spread=0.20)
+            HumanBehavior.sleep_jittered(0.12, spread=0.20)
 
         self._heroes_deployed_in_battle = True
 
@@ -1683,8 +1795,9 @@ class DeploymentStrategy:
                     hud_mask=hud_safe,
                     settings_cfg=SETTINGS,
                 )
-                if self._is_spell_duplicate("jump", jx, jy):
-                    log.info("  ⏭️ [%s] Salto duplicado bloqueado en (%d, %d) (radio exclusión %.0f px).", zone_name, jx, jy, self._get_spell_exclusion_radius("jump"))
+                projected_center_jumps = self._get_projected_active_jumps(zone_name=zone_name)
+                if self._is_spell_duplicate("jump", jx, jy) or self._has_projected_active_jump_near((jx, jy), projected_center_jumps, factor=1.2):
+                    log.info("  ⏭️ [%s] Salto duplicado bloqueado en (%d, %d).", zone_name, jx, jy)
                     continue
                 log.info("  🟢 Lanzando Hechizo de Salto en %s ((%d, %d))... (Remanente: %d)", name, jx, jy, self._troop_inventory.get("jump", 0) - 1)
                 if hasattr(self, "_combat_zones"):
@@ -1694,6 +1807,7 @@ class DeploymentStrategy:
                 cast_count += 1
                 deployed_targets.append((jx, jy))
                 self._used_jump_points.append((jx, jy))
+                self._register_active_jump(jx, jy, zone_name=zone_name)
                 self._record_cast_spell("jump", jx, jy)
                 time.sleep(random.uniform(0.32, 0.42))
 
@@ -2223,11 +2337,17 @@ class DeploymentStrategy:
         ty = int(np.clip(ty, safe_bounds[1], safe_bounds[3]))
         return (tx, ty), mask
 
-    def _wait_after_pan(self, fallback_sec: float = 0.50):
-        if not getattr(self.device, "is_mock", False) and hasattr(self.device, "wait_camera_settled"):
+    def _wait_after_pan(self, fallback_sec: float = 0.35):
+        cam_cfg = SETTINGS.get("camera", {}) if isinstance(SETTINGS, dict) else {}
+        use_settle_check = bool(cam_cfg.get("use_frame_settle_check", False))
+        if use_settle_check and not getattr(self.device, "is_mock", False) and hasattr(self.device, "wait_camera_settled"):
             settled = self.device.wait_camera_settled(timeout=1.2, max_shift=0.8, max_diff=25.0, need=2)
             if not settled:
                 HumanBehavior.sleep_jittered(0.35, spread=0.15)
+        elif not getattr(self.device, "is_mock", False):
+            lo = float(cam_cfg.get("pan_settle_min_sec", 0.28))
+            hi = float(cam_cfg.get("pan_settle_max_sec", 0.42))
+            HumanBehavior.sleep_range(lo, max(lo, hi))
         else:
             HumanBehavior.sleep_jittered(fallback_sec, spread=0.15)
 
@@ -2935,6 +3055,8 @@ class DeploymentStrategy:
         unreviewed_flanks: list[str] | None = None,
         pending_flank_targets: list | None = None,
         accessibility_map: dict[int, Any] | None = None,
+        projected_active_jumps: list[tuple[int, int, float]] | None = None,
+        shift_from_center: tuple[int, int] | None = None,
     ):
         """
         Lanza Hechizos de Salto adaptativos en vistas de flanco (NORTE, SUR, ESTE, OESTE)
@@ -2990,8 +3112,10 @@ class DeploymentStrategy:
                 break
 
             tx, ty = int(target_d.center[0]), int(target_d.center[1])
-            # Si ya hay un salto cercano (<140px), no duplicar
+            # Si ya hay un salto cercano (<140px) o un salto activo proyectado, no duplicar
             if any(np.hypot(tx - jx, ty - jy) < 140.0 for jx, jy in active_jumps):
+                continue
+            if projected_active_jumps and self._has_projected_active_jump_near((tx, ty), projected_active_jumps, factor=1.2):
                 continue
 
             crossings = []
@@ -3039,8 +3163,10 @@ class DeploymentStrategy:
                     settings_cfg=SETTINGS,
                 )
 
-                # Separación mínima con otros saltos y anti-duplicado global del ataque
-                if self._is_spell_duplicate("jump", int(jump_x), int(jump_y)):
+                # Separación mínima con otros saltos, memoria espacial activa y anti-duplicado global
+                if self._is_spell_duplicate("jump", int(jump_x), int(jump_y)) or (
+                    projected_active_jumps and self._has_projected_active_jump_near((jump_x, jump_y), projected_active_jumps, factor=1.2)
+                ):
                     continue
 
                 if self._ensure_spell_selected("jump"):
@@ -3059,7 +3185,9 @@ class DeploymentStrategy:
                         hud_mask=hud_safe,
                         settings_cfg=SETTINGS,
                     )
-                    if self._is_spell_duplicate("jump", jx, jy):
+                    if self._is_spell_duplicate("jump", jx, jy) or (
+                        projected_active_jumps and self._has_projected_active_jump_near((jx, jy), projected_active_jumps, factor=1.2)
+                    ):
                         continue
                     log.info(
                         "  🟢 [%s] Lanzando Hechizo de Salto sobre muro hacia %s en (%d, %d)... (Remanente: %d)",
@@ -3071,6 +3199,7 @@ class DeploymentStrategy:
                     self._troop_inventory["jump"] -= 1
                     flank_jumps_cast += 1
                     active_jumps.append((jx, jy))
+                    self._register_active_jump(jx, jy, zone_name=zone_name, shift_from_center=shift_from_center)
                     self._record_cast_spell("jump", jx, jy)
                     time.sleep(random.uniform(0.32, 0.42))
 
@@ -3109,6 +3238,8 @@ class DeploymentStrategy:
         if screen is None:
             log.warning("[%s] No se pudo obtener captura de pantalla.", zone_name)
             return 0, []
+        self._last_attack_screen = screen
+        self._last_zone_wall_mask = None
 
         h, w = screen.shape[:2]
 
@@ -3170,12 +3301,27 @@ class DeploymentStrategy:
         has_clean_forbidden = bool(binary_clean_mask is not None and np.any(binary_clean_mask != 0))
         safe_bounds_eval = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
 
+        zone_shift: tuple[int, int] | None = None
+        if zone_key != "CENTRO":
+            center_entry = getattr(self, "_frozen_deploy_masks", {}).get("CENTRO")
+            if isinstance(center_entry, dict) and isinstance(center_entry.get("screen"), np.ndarray):
+                zone_shift = self._compute_exact_camera_shift(center_entry["screen"], screen)
+        projected_active_jumps = self._get_projected_active_jumps(zone_name=zone_key, shift_from_center=zone_shift)
+
+        skip_wall_seg = (
+            zone_key != "CENTRO"
+            and self._troop_inventory.get("jump", 0) <= 0
+            and self._troop_inventory.get("swb", 0) <= 0
+            and not projected_active_jumps
+        )
         acc_res, acc_map = self._classify_zone_accessibility(
             screen=screen,
             detections=valid_dets,
             clean_mask=clean_mask,
             zone_name=zone_key,
             precomputed_wall_mask=precomputed_wall_mask,
+            skip_wall_seg=skip_wall_seg,
+            projected_active_jumps=projected_active_jumps,
         )
 
         prev_zone_screen = getattr(self, "_active_zone_screen", None)
@@ -3350,6 +3496,8 @@ class DeploymentStrategy:
                     unreviewed_flanks=unreviewed_flanks,
                     pending_flank_targets=pending_flank_targets,
                     accessibility_map=acc_map,
+                    projected_active_jumps=projected_active_jumps,
+                    shift_from_center=zone_shift,
                 )
 
         safe_bounds = (self._SAFE_X_MIN, safe_y_min, self._SAFE_X_MAX, safe_y_max)
@@ -3689,6 +3837,12 @@ class DeploymentStrategy:
                         np.hypot(d_item.center[0] - jx, d_item.center[1] - jy) < 160.0
                         or (fwp is not None and np.hypot(fwp[0] - jx, fwp[1] - jy) < 160.0)
                         for jx, jy in self._used_jump_points
+                    ) or (
+                        bool(projected_active_jumps)
+                        and (
+                            self._has_projected_active_jump_near(d_item.center, projected_active_jumps, factor=1.2)
+                            or (fwp is not None and self._has_projected_active_jump_near(fwp, projected_active_jumps, factor=1.2))
+                        )
                     )
                     has_wb_drop = any(
                         np.hypot(r_dx - bx, r_dy - by) < wb_excl
@@ -3735,6 +3889,26 @@ class DeploymentStrategy:
             return None
 
         def _tap_goblin_burst(pt: tuple[int, int], burst_quota: int) -> int:
+            fast_enabled = bool(SETTINGS.get("attack", {}).get("fast_deploy_enabled", True))
+            is_real_dev = (
+                self.device is not None
+                and not getattr(self.device, "is_mock", False)
+                and type(self.device).__name__ != "MagicMock"
+            )
+            if fast_enabled and is_real_dev and burst_quota >= 4 and hasattr(self.device, "hold_burst"):
+                jx, jy = HumanBehavior.enforce_min_separation(
+                    pt,
+                    previous_points=burst_tap_history[-3:],
+                    min_dist_px=min_burst_sep,
+                    bounds=safe_bounds,
+                    jitter_px=5,
+                    validator=_is_legal_drop,
+                )
+                self.device.hold_burst(jx, jy, count=burst_quota)
+                burst_tap_history.append((jx, jy))
+                self._troop_inventory["goblins"] -= burst_quota
+                return burst_quota
+
             deployed_n = 0
             for idx_q in range(burst_quota):
                 jx, jy = HumanBehavior.enforce_min_separation(
@@ -3745,7 +3919,10 @@ class DeploymentStrategy:
                     jitter_px=5,
                     validator=_is_legal_drop,
                 )
-                self._raw_click(jx, jy)
+                if fast_enabled and is_real_dev and hasattr(self.device, "fast_tap"):
+                    self.device.fast_tap(jx, jy)
+                else:
+                    self._raw_click(jx, jy)
                 burst_tap_history.append((jx, jy))
                 self._troop_inventory["goblins"] -= 1
                 deployed_n += 1
@@ -3754,6 +3931,8 @@ class DeploymentStrategy:
             return deployed_n
 
         n_targets = len(reachable_targets)
+        max_dist_t0 = float(atk_cfg_z.get("max_deploy_dist_tier0_px", 200.0))
+        max_dist_enc = float(atk_cfg_z.get("max_deploy_dist_enclosed_px", 280.0))
         for idx_t, (d, (raw_drop_x, raw_drop_y)) in enumerate(reachable_targets):
             if self._troop_inventory.get("goblins", 0) <= 0:
                 log.info("🛑 [%s] Inventario de duendes agotado (0 restantes). Finalizando despliegue de duendes.", zone_name)
@@ -3767,6 +3946,17 @@ class DeploymentStrategy:
                 jitter_px=3,
                 validator=_is_legal_drop,
             )
+            target_tier = acc_map[id(d)].tier if id(d) in acc_map else 0
+            deploy_dist = float(np.hypot(drop_x - float(d.center[0]), drop_y - float(d.center[1])))
+            max_allowed_dist = max_dist_t0 if target_tier == 0 else max_dist_enc
+            if deploy_dist > max_allowed_dist:
+                log.info(
+                    "⏭️ [%s] %s omitido por distancia excesiva (dist=%.1f px > %.0f, tier=%d).",
+                    zone_name, d.cls_name, deploy_dist, max_allowed_dist, target_tier,
+                )
+                unreached_targets.append(d)
+                continue
+
             zone_drop_history.append((drop_x, drop_y))
 
             desired_quota = self._GOBLIN_QUOTA.get(d.cls_name, 2)
@@ -3781,17 +3971,22 @@ class DeploymentStrategy:
             drop_used = (drop_x, drop_y)
             target_bounced_permanently = False
 
-            # Verificar posible rebote en zona roja tras primer impacto, almacenes/TH o último objetivo
-            should_verify_bounce = (
-                self.device is not None
-                and SETTINGS.get("attack", {}).get("verify_red_zone_bounce", True)
-                and (
+            # Verificar posible rebote en zona roja (por defecto solo en el primer drop de cada zona)
+            verify_mode = str(SETTINGS.get("attack", {}).get("verify_red_zone_mode", "first_per_zone")).lower()
+            if verify_mode == "first_per_zone":
+                verify_cond = (idx_t == 0)
+            else:
+                verify_cond = (
                     idx_t == 0
                     or idx_t == n_targets - 1
                     or "storage" in d.cls_name
                     or d.cls_name == "town_hall"
                     or (idx_t % 3 == 0)
                 )
+            should_verify_bounce = (
+                self.device is not None
+                and SETTINGS.get("attack", {}).get("verify_red_zone_bounce", True)
+                and verify_cond
             )
             if should_verify_bounce and deployed_here > 0:
                 post_screen = self.device.screenshot()
@@ -3940,8 +4135,9 @@ class DeploymentStrategy:
         return total_deployed, unreached_targets
 
     def _has_useful_troops_for_flank(self) -> bool:
-        """Indica si aún quedan tropas desplegables útiles (duendes) para explorar flancos."""
-        return self._troop_inventory.get("goblins", 0) > 0
+        """Indica si aún quedan suficientes duendes para justificar explorar otro flanco."""
+        min_goblins = int(SETTINGS.get("attack", {}).get("min_goblins_for_flank", 8))
+        return self._troop_inventory.get("goblins", 0) >= min_goblins
 
     def are_goblins_exhausted(self) -> bool:
         """Retorna True si el inventario de duendes llegó a 0 o el slot fue detectado agotado."""
@@ -4053,6 +4249,7 @@ class DeploymentStrategy:
         self._opened_breaches.clear()
         self._opened_wall_breaches = []
         self._used_jump_points.clear()
+        self._active_jumps = []
         self._cast_spells_log = []
         self._tier_counts_summary = {0: 0, 1: 0, 2: 0}
         self._loot_ge_window = []
@@ -4086,6 +4283,14 @@ class DeploymentStrategy:
 
         phase1_centers: list[tuple[int, int]] = []
         phase1_deployed = 0
+        phase1_wall_mask = None
+        offered = getattr(self, "_offered_loot", None)
+        offered_ge = (
+            int(offered.get("gold") or 0) + int(offered.get("elixir") or 0)
+            if isinstance(offered, dict)
+            else 0
+        )
+        self._last_known_loot_ge = offered_ge if offered_ge > 0 else None
         if two_phase_enabled:
             log.info("📍 --- FASE 1 (Exterior sin Saltos): Limpiando periferia accesible ---")
             phase1_deployed, phase1_unreached = self._execute_single_zone_quota_deploy(
@@ -4100,33 +4305,44 @@ class DeploymentStrategy:
                 exterior_only=True,
                 attacked_centers_out=phase1_centers,
             )
+            phase1_wall_mask = getattr(self, "_last_zone_wall_mask", None)
+            skip_ext_min = int(atk_cfg.get("skip_exterior_settle_min_loot", 1300000))
             if phase1_deployed > 0 and self.device is not None:
-                settle_sec = float(atk_cfg.get("exterior_settle_sec", 5.0))
-                if settle_sec > 0.0 and not getattr(self.device, "is_mock", False):
-                    time.sleep(settle_sec)
-                mid_loot = None
-                try:
-                    mid_screen = self.device.screenshot()
-                    if mid_screen is not None:
-                        mid_loot = self._get_resource_reader().read_enemy_loot(mid_screen)
-                except Exception as e_mid:
-                    log.debug("Error leyendo botín tras Fase 1 exterior: %s", e_mid)
-                core_min_g = int(atk_cfg.get("core_entry_min_gold", 150000))
-                core_min_e = int(atk_cfg.get("core_entry_min_elixir", 150000))
-                core_min_d = int(atk_cfg.get("core_entry_min_dark", 1500))
-                if not should_enter_core_from_loot(mid_loot, core_min_g, core_min_e, core_min_d):
+                if (offered_ge >= skip_ext_min) or (phase1_deployed <= 6):
                     log.info(
-                        "💎 Botín restante bajo tras limpieza exterior (%s < %d/%d/%d). Omitiendo Fase 2 y ahorrando %d Saltos.",
-                        mid_loot, core_min_g, core_min_e, core_min_d, self._troop_inventory.get("jump", 0),
+                        "⚡ Omitiendo espera exterior (%s, drops_ext=%d) — entrando directo a Fase 2 (Núcleo).",
+                        f"ofrecido={offered_ge:,}" if offered_ge > 0 else "pocos drops",
+                        phase1_deployed,
                     )
-                    self._exterior_only_exit = True
-                    self._early_exit_reason = "exterior_clear_only"
+                else:
+                    settle_sec = float(atk_cfg.get("exterior_settle_sec", 3.0))
+                    if settle_sec > 0.0 and not getattr(self.device, "is_mock", False):
+                        time.sleep(settle_sec)
+                    mid_loot = None
                     try:
-                        self._save_quota_attack_debug_image(deployed_drops_log)
-                    except Exception:
-                        pass
-                    return True
-                log.info("🔥 Botín restante supera umbral (o desconocido=%s) — entrando a Fase 2 (Núcleo con Saltos).", mid_loot is None)
+                        mid_screen = self.device.screenshot()
+                        if mid_screen is not None:
+                            mid_loot = self._get_resource_reader().read_enemy_loot(mid_screen)
+                    except Exception as e_mid:
+                        log.debug("Error leyendo botín tras Fase 1 exterior: %s", e_mid)
+                    if isinstance(mid_loot, dict) and mid_loot.get("gold") is not None and mid_loot.get("elixir") is not None:
+                        self._last_known_loot_ge = int(mid_loot["gold"]) + int(mid_loot["elixir"])
+                    core_min_g = int(atk_cfg.get("core_entry_min_gold", 150000))
+                    core_min_e = int(atk_cfg.get("core_entry_min_elixir", 150000))
+                    core_min_d = int(atk_cfg.get("core_entry_min_dark", 1500))
+                    if not should_enter_core_from_loot(mid_loot, core_min_g, core_min_e, core_min_d):
+                        log.info(
+                            "💎 Botín restante bajo tras limpieza exterior (%s < %d/%d/%d). Omitiendo Fase 2 y ahorrando %d Saltos.",
+                            mid_loot, core_min_g, core_min_e, core_min_d, self._troop_inventory.get("jump", 0),
+                        )
+                        self._exterior_only_exit = True
+                        self._early_exit_reason = "exterior_clear_only"
+                        try:
+                            self._save_quota_attack_debug_image(deployed_drops_log)
+                        except Exception:
+                            pass
+                        return True
+                    log.info("🔥 Botín restante supera umbral (o desconocido=%s) — entrando a Fase 2 (Núcleo con Saltos).", mid_loot is None)
 
         # ── FASE 1 / 2: VISTA CENTRAL (Núcleo con Saltos) ─────────────────────
         log.info("📍 --- %s: Operando en Zona Central ---", "FASE 2 (Núcleo)" if two_phase_enabled else "FASE 1")
@@ -4141,10 +4357,11 @@ class DeploymentStrategy:
             precomputed_red=red_contour,
             unreviewed_flanks=configured_flanks if enable_pan else [],
             exclude_centers=set(phase1_centers) if phase1_centers else None,
+            precomputed_wall_mask=phase1_wall_mask,
         )
 
         total_center_deployed = phase1_deployed + deployed_center
-        if self._check_interzone_dloot_exit("CENTRO", screen=screen_centered):
+        if self._check_interzone_dloot_exit("CENTRO", screen=screen_centered, has_pending_flanks=bool(enable_pan and unreached)):
             try:
                 self._save_quota_attack_debug_image(deployed_drops_log)
             except Exception:
@@ -4172,11 +4389,43 @@ class DeploymentStrategy:
         unreached_east = flank_buckets["east"]
         unreached_west = flank_buckets["west"]
 
-        will_visit_south = bool(
-            enable_pan and (("south" in configured_flanks and (enable_full_cross_pan or bool(unreached_south))) or forced_ns_pan)
-        )
-        will_visit_east = bool(enable_pan and "east" in configured_flanks and (enable_full_cross_pan or bool(unreached_east)))
-        will_visit_west = bool(enable_pan and "west" in configured_flanks and (enable_full_cross_pan or bool(unreached_west)))
+        min_rem_loot_flank = int(atk_cfg.get("min_remaining_loot_for_flank_pan", 220000))
+
+        def _is_flank_worth_panning(flank_key: str, targets_in_flank: list) -> bool:
+            if not enable_pan or flank_key not in configured_flanks:
+                return False
+            if enable_full_cross_pan:
+                return True
+            if forced_ns_pan and flank_key in ("north", "south"):
+                return True
+            if not targets_in_flank:
+                return False
+            known_ge = getattr(self, "_last_known_loot_ge", None)
+            if known_ge is None and getattr(self, "_loot_ge_window", None):
+                known_ge = self._loot_ge_window[-1][1]
+            if known_ge is not None and known_ge < min_rem_loot_flank:
+                return False
+            has_breach_tools = (
+                self._troop_inventory.get("jump", 0) > 0
+                or self._troop_inventory.get("swb", 0) > 0
+            )
+            has_active_jumps = any(
+                float(e.get("expires_at", 0.0)) > time.monotonic()
+                for e in getattr(self, "_active_jumps", [])
+            )
+            collectors_n = sum(1 for t in targets_in_flank if "collector" in getattr(t, "cls_name", ""))
+            storages_n = sum(
+                1 for t in targets_in_flank
+                if "storage" in getattr(t, "cls_name", "") or getattr(t, "cls_name", "") == "town_hall"
+            )
+            if not has_breach_tools and not has_active_jumps:
+                return collectors_n >= 2
+            return storages_n >= 1 or collectors_n >= 2 or len(targets_in_flank) >= max(2, min_unreached)
+
+        will_visit_north = _is_flank_worth_panning("north", unreached_north)
+        will_visit_south = _is_flank_worth_panning("south", unreached_south)
+        will_visit_east = _is_flank_worth_panning("east", unreached_east)
+        will_visit_west = _is_flank_worth_panning("west", unreached_west)
 
         south_rescue_triggered = False
         south_rescue_loot_sum: int | None = None
@@ -4188,11 +4437,11 @@ class DeploymentStrategy:
                 will_visit_south = True
                 should_pan = True
 
-        if should_pan:
+        if should_pan and (will_visit_north or will_visit_south or will_visit_east or will_visit_west):
             # ── FASE 2: FLANCO NORTE ──────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
                 log.info("🛑 Inventario de duendes agotado (0 restantes). Omitiendo paneos restantes.")
-            elif ("north" in configured_flanks and (enable_full_cross_pan or unreached_north)) or forced_ns_pan:
+            elif will_visit_north:
                 if unreached_north:
                     desc_north = f"{len(unreached_north)} objetivos pendientes"
                 elif forced_ns_pan:
@@ -4207,7 +4456,7 @@ class DeploymentStrategy:
                 pending_after_north = list(unreached_south) + list(unreached_east) + list(unreached_west)
                 # Paneo hacia Flanco Norte
                 self._pan_flank("north")
-                self._wait_after_pan(fallback_sec=0.50)
+                self._wait_after_pan(fallback_sec=0.35)
                 try:
                     self._execute_single_zone_quota_deploy(
                         zone_name="NORTE",
@@ -4217,11 +4466,13 @@ class DeploymentStrategy:
                         pending_flank_targets=pending_after_north,
                     )
                 finally:
-                    # Desplazamiento recíproco obligatorio para regresar al Centro exacto
-                    log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Norte al Centro...")
-                    self._pan_flank("north", reverse=True)
-                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
-                if self._check_interzone_dloot_exit("NORTE"):
+                    if will_visit_south or will_visit_east or will_visit_west:
+                        log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Norte al Centro...")
+                        self._pan_flank("north", reverse=True)
+                        self._wait_after_pan(fallback_sec=0.35)
+                    else:
+                        log.info("⚡ Último flanco completado (NORTE); omitiendo retorno recíproco al Centro.")
+                if self._check_interzone_dloot_exit("NORTE", has_pending_flanks=bool(will_visit_south or will_visit_east or will_visit_west)):
                     will_visit_south = False
                     will_visit_east = False
                     will_visit_west = False
@@ -4252,7 +4503,7 @@ class DeploymentStrategy:
                 pending_after_south = list(unreached_east) + list(unreached_west)
                 drops_before_south = len(deployed_drops_log)
                 self._pan_flank("south")
-                self._wait_after_pan(fallback_sec=0.50)
+                self._wait_after_pan(fallback_sec=0.35)
                 try:
                     self._execute_single_zone_quota_deploy(
                         zone_name="SUR",
@@ -4268,17 +4519,19 @@ class DeploymentStrategy:
                             new_south_drops,
                         )
                 finally:
-                    # Desplazamiento recíproco obligatorio para regresar al Centro exacto
-                    log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Sur al Centro...")
-                    self._pan_flank("south", reverse=True)
-                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
-                if self._check_interzone_dloot_exit("SUR"):
+                    if will_visit_east or will_visit_west:
+                        log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Sur al Centro...")
+                        self._pan_flank("south", reverse=True)
+                        self._wait_after_pan(fallback_sec=0.35)
+                    else:
+                        log.info("⚡ Último flanco completado (SUR); omitiendo retorno recíproco al Centro.")
+                if self._check_interzone_dloot_exit("SUR", has_pending_flanks=bool(will_visit_east or will_visit_west)):
                     will_visit_east = False
                     will_visit_west = False
 
-            if SETTINGS.get("attack", {}).get("recenter_zoom_between_axes", False):
+            if (will_visit_east or will_visit_west) and SETTINGS.get("attack", {}).get("recenter_zoom_between_axes", False):
                 self.device.zoom_out()
-                self._wait_after_pan(fallback_sec=0.50)
+                self._wait_after_pan(fallback_sec=0.35)
 
             # ── FASE 4: FLANCO ESTE ──────────────────────────────────────────
             if not self._has_useful_troops_for_flank():
@@ -4288,7 +4541,7 @@ class DeploymentStrategy:
                 log.info("📍 --- FASE 4: Paneo hacia Flanco Este (%s) ---", desc_east)
                 rem_after_east = ["west"] if will_visit_west else []
                 self._pan_flank("east")
-                self._wait_after_pan(fallback_sec=0.50)
+                self._wait_after_pan(fallback_sec=0.35)
                 try:
                     self._execute_single_zone_quota_deploy(
                         zone_name="ESTE",
@@ -4298,11 +4551,13 @@ class DeploymentStrategy:
                         pending_flank_targets=list(unreached_west),
                     )
                 finally:
-                    # Desplazamiento recíproco obligatorio para regresar al Centro exacto
-                    log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Este al Centro...")
-                    self._pan_flank("east", reverse=True)
-                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
-                if self._check_interzone_dloot_exit("ESTE"):
+                    if will_visit_west:
+                        log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Este al Centro...")
+                        self._pan_flank("east", reverse=True)
+                        self._wait_after_pan(fallback_sec=0.35)
+                    else:
+                        log.info("⚡ Último flanco completado (ESTE); omitiendo retorno recíproco al Centro.")
+                if self._check_interzone_dloot_exit("ESTE", has_pending_flanks=bool(will_visit_west)):
                     will_visit_west = False
 
             # ── FASE 5: FLANCO OESTE ─────────────────────────────────────────
@@ -4312,20 +4567,15 @@ class DeploymentStrategy:
                 desc_west = f"{len(unreached_west)} objetivos pendientes" if unreached_west else "Barrido Completo 4 Cuadrantes"
                 log.info("📍 --- FASE 5: Paneo hacia Flanco Oeste (%s) ---", desc_west)
                 self._pan_flank("west")
-                self._wait_after_pan(fallback_sec=0.50)
-                try:
-                    self._execute_single_zone_quota_deploy(
-                        zone_name="OESTE",
-                        deployed_drops_log=deployed_drops_log,
-                        skip_spells=False,
-                        unreviewed_flanks=[],
-                        pending_flank_targets=[],
-                    )
-                finally:
-                    # Desplazamiento recíproco obligatorio para regresar al Centro exacto
-                    log.info("🔄 Desplazamiento recíproco: Regresando del Flanco Oeste al Centro...")
-                    self._pan_flank("west", reverse=True)
-                    HumanBehavior.sleep_jittered(0.50, spread=0.14)
+                self._wait_after_pan(fallback_sec=0.35)
+                self._execute_single_zone_quota_deploy(
+                    zone_name="OESTE",
+                    deployed_drops_log=deployed_drops_log,
+                    skip_spells=False,
+                    unreviewed_flanks=[],
+                    pending_flank_targets=[],
+                )
+                log.info("⚡ Último flanco completado (OESTE); omitiendo retorno recíproco al Centro.")
 
         # ── FASE FINAL: AUDITORÍA VISUAL ─────────────────────────────────────
         try:
@@ -4344,7 +4594,9 @@ class DeploymentStrategy:
         self.last_quota_attack_latest_path = out_path
         self.last_quota_attack_debug_path = out_path_ts
 
-        screen = self.device.screenshot() if self.device else None
+        screen = getattr(self, "_last_attack_screen", None)
+        if screen is None and self.device:
+            screen = self.device.screenshot()
         if isinstance(screen, np.ndarray) and screen.size > 0:
             dbg = screen.copy()
         else:
@@ -4397,6 +4649,7 @@ class DeploymentStrategy:
         self._opened_breaches.clear()
         self._opened_wall_breaches = []
         self._used_jump_points.clear()
+        self._active_jumps = []
         self._cast_spells_log = []
 
         try:

@@ -34,6 +34,7 @@ class ArmyChecker:
         self.vision = vision
         self.tpl_goblin_slot = "assets/buttons/goblin_slot.png"
         self.tpl_swb_slot = "assets/buttons/super_wall_breaker_slot.png"
+        self.tpl_wb_squad_slot = "assets/buttons/wall_breaker_squad_slot.png"
         self.tpl_hero_king = "assets/buttons/hero_king_slot.png"
         self.tpl_hero_queen = "assets/buttons/hero_queen_slot.png"
         self.tpl_hero_warden = "assets/buttons/hero_warden_slot.png"
@@ -272,6 +273,8 @@ class ArmyChecker:
         goblin = _get_slot("find_goblin_in_battle_bar", self.tpl_goblin_slot, 0.66)
         goblin_count = self.read_goblin_count_in_battle_bar(screenshot, goblin_pos=goblin) if goblin else None
         swb = _get_slot("find_super_wall_breaker_in_battle_bar", self.tpl_swb_slot, 0.68)
+        if swb is None:
+            swb = _match_crop(self.tpl_wb_squad_slot, 0.68)
         edrag = _get_slot("find_edrag_in_battle_bar", self.tpl_edrag_slot, 0.70)
         siege = _get_slot("find_siege_machine_in_battle_bar", self.tpl_siege_machine, 0.70)
         jump = _get_slot("find_jump_spell_in_battle_bar", self.tpl_spell_jump, 0.72)
@@ -313,13 +316,33 @@ class ArmyChecker:
         )
 
     def find_super_wall_breaker_in_battle_bar(self, screenshot) -> tuple[int, int] | None:
-        return self.vision.find_template(
+        pos = self.vision.find_template(
             screenshot, self.tpl_swb_slot, threshold=0.68, zona="MITAD_INFERIOR"
+        )
+        if pos is not None:
+            return pos
+        return self.vision.find_template(
+            screenshot, self.tpl_wb_squad_slot, threshold=0.68, zona="MITAD_INFERIOR"
         )
 
     def find_edrag_in_battle_bar(self, screenshot) -> tuple[int, int] | None:
         return self.vision.find_template(
             screenshot, self.tpl_edrag_slot, threshold=0.70, zona="MITAD_INFERIOR"
+        )
+
+    def find_event_troop_in_battle_bar(
+        self, screenshot, template_path: str | None = None
+    ) -> tuple[int, int] | None:
+        """Localiza la tropa de evento configurada (p. ej. Yeti Nevado) en la barra de batalla."""
+        if screenshot is None:
+            return None
+        tpl = template_path or SETTINGS.get("attack", {}).get(
+            "event_troop_template", "templates/events/christmas/yeti_nevado.png"
+        )
+        if not tpl:
+            return None
+        return self.vision.find_template(
+            screenshot, tpl, threshold=0.68, zona="MITAD_INFERIOR"
         )
 
     def find_rage_spell_in_battle_bar(self, screenshot) -> tuple[int, int] | None:
@@ -390,10 +413,16 @@ class ArmyChecker:
     def detect_active_army_type(self, screenshot) -> str:
         """
         Determina la estrategia de ataque activa.
+        Si `event_spam_mode` está activo, reutiliza la rutina masiva `edrag_rush`.
         Respeta la configuración manual si se especificó en settings.json,
         o auto-detecta en base a las tropas visibles en la barra de batalla.
         """
-        configured_mode = SETTINGS.get("attack", {}).get("attack_strategy", "auto")
+        atk_cfg = SETTINGS.get("attack", {})
+        if bool(atk_cfg.get("event_spam_mode", False)):
+            log.info("🎄 Modo evento masivo activo (event_spam_mode=True) -> Reutilizando rutina 'edrag_rush'")
+            return "edrag_rush"
+
+        configured_mode = atk_cfg.get("attack_strategy", "auto")
         if configured_mode in {"edrag_rush", "sneaky_farming"}:
             return configured_mode
 

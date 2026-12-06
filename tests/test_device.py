@@ -107,6 +107,52 @@ class TestDeviceAbstraction(unittest.TestCase):
         self.assertEqual(mock_dev.press_back_calls, 0)
         self.assertEqual(mock_dev.zoom_half_calls, 0)
 
+    def test_zoom_out_uses_single_wide_pinch_when_frame_settle_disabled(self):
+        """Con camera.use_frame_settle_check=false, zoom_out usa 1 pinch_in(90, 40) sin wait_camera_settled."""
+        from unittest.mock import MagicMock, patch
+        from core.device import Device
+
+        dev = Device(serial="test")
+        dev.d = MagicMock()
+        dev.wait_camera_settled = MagicMock()
+
+        with patch("core.device.SETTINGS", {"camera": {"use_frame_settle_check": False, "pan_settle_min_sec": 0.28, "pan_settle_max_sec": 0.42}}), \
+             patch("core.device.HumanBehavior.sleep_range") as mock_sleep_range:
+            dev.zoom_out()
+
+        dev.d.pinch_in.assert_called_once_with(percent=90, steps=40)
+        dev.wait_camera_settled.assert_not_called()
+        mock_sleep_range.assert_called_once_with(0.28, 0.42)
+
+    def test_fast_tap_and_hold_burst_use_touch_down_move_up_with_fallback(self):
+        """fast_tap y hold_burst usan touch.down/move/up en dispositivo real y caen a tap en excepción/mock."""
+        from unittest.mock import MagicMock, patch
+        from core.device import Device
+
+        dev = Device(serial="test")
+        dev.d = MagicMock()
+
+        with patch("core.device.time.sleep", return_value=None):
+            dev.fast_tap(500, 400)
+        dev.d.touch.down.assert_called_once_with(500, 400)
+        dev.d.touch.up.assert_called_once_with(500, 400)
+        dev.d.click.assert_not_called()
+
+        dev.d.reset_mock()
+        with patch("core.device.time.sleep", return_value=None):
+            dev.hold_burst(600, 500, count=6)
+        dev.d.touch.down.assert_called_once_with(600, 500)
+        self.assertEqual(dev.d.touch.move.call_count, 2)
+        dev.d.touch.up.assert_called_once()
+        dev.d.click.assert_not_called()
+
+        # Fallback a tap en excepción
+        dev.d.reset_mock()
+        dev.d.touch.down.side_effect = RuntimeError("touch err")
+        dev.tap = MagicMock()
+        dev.fast_tap(100, 200)
+        dev.tap.assert_called_once_with(100, 200, humanize=False)
+
 
 if __name__ == "__main__":
     unittest.main()

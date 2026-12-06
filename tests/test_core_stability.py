@@ -543,6 +543,62 @@ class TestStateMachineCoreStability(unittest.TestCase):
             self.assertNotEqual(sm._attack_end_reason, "goblins_exhausted_stalled")
             self.assertEqual(sm._attack_end_reason, "completed")
 
+    def test_collecting_loot_waits_clean_capture_and_retries_on_glitch(self):
+        """COLLECTING_LOOT espera 0.7s tras attack_btn, reintenta 1 vez si lee <1000 con saldo previo alto y dispara handle_popup tras 3.5s."""
+        # (a) Caso rápido + guard anti-glitch: 1ra lectura da 1 (<1000) con saldo previo 10M -> reintenta tras 0.8s
+        self.sm.state = BotState.COLLECTING_LOOT
+        self.sm.vision.find_any = MagicMock(return_value=("attack_btn.png", 100, 900))
+        self.sm.proc_mgr.handle_popup = MagicMock(return_value=False)
+        self.sm.ledger.rss_current = {"gold": 10_000_000, "elixir": 10_000_000, "dark_elixir": 200_000}
+        self.sm.reader.read_own_resources = MagicMock(side_effect=[
+            {"gold": 1, "elixir": 1, "dark_elixir": 1},
+            {"gold": 10_500_000, "elixir": 10_400_000, "dark_elixir": 202_000},
+        ])
+        self.sm.ledger.record_post_attack = MagicMock(return_value={"gold": 500_000, "elixir": 400_000, "dark_elixir": 2_000})
+        self.sm._record_attack_telemetry = MagicMock()
+        self.sm.device.screenshot.reset_mock()
+
+        with patch("core.state_machine.time.sleep", return_value=None):
+            self.sm._tick()
+
+        self.assertEqual(self.sm.state, BotState.MAIN_VILLAGE)
+        self.assertEqual(self.sm.reader.read_own_resources.call_count, 2)
+        self.sm.proc_mgr.handle_popup.assert_not_called()
+
+        # (b) Caso popup/cofre: tras >= 3.5s sin attack_btn, dispara handle_popup(screenshot=...) 1 vez
+        self.sm.state = BotState.COLLECTING_LOOT
+        self.sm.device.screenshot.reset_mock()
+        self.sm.vision.find_any = MagicMock(side_effect=[None, None, ("attack_btn.png", 100, 900)])
+        self.sm.proc_mgr.handle_popup = MagicMock(return_value=True)
+        self.sm.reader.read_own_resources = MagicMock(return_value={"gold": 10_500_000, "elixir": 10_400_000, "dark_elixir": 202_000})
+
+        with patch("core.state_machine.time.sleep", return_value=None), \
+             patch("core.state_machine.time.monotonic", side_effect=[100.0, 100.0, 101.0, 101.0, 104.0, 104.0, 104.5]):
+            self.sm._tick()
+
+        self.assertEqual(self.sm.state, BotState.MAIN_VILLAGE)
+        self.sm.proc_mgr.handle_popup.assert_called_once()
+
+    def test_evaluating_loot_passes_initial_screen_to_read_enemy_loot_stable(self):
+        """EVALUATING_LOOT pasa initial_screen a read_enemy_loot_stable y ésta ahorra 1 captura ADB."""
+        from vision.resource_reader import ResourceReader
+        from core.vision import Vision
+
+        real_reader = ResourceReader(Vision())
+        dummy_f1 = np.zeros((10, 10, 3), dtype=np.uint8)
+        dummy_f2 = np.zeros((10, 10, 3), dtype=np.uint8)
+        shot_fn = MagicMock(return_value=dummy_f2)
+
+        with patch.object(
+            real_reader,
+            "_extract_rois",
+            return_value={"gold": 900_000, "elixir": 900_000, "dark_elixir": 8_000},
+        ):
+            res = real_reader.read_enemy_loot_stable(shot_fn, needed=2, initial_screen=dummy_f1)
+
+        self.assertEqual(res, {"gold": 900_000, "elixir": 900_000, "dark_elixir": 8_000})
+        shot_fn.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

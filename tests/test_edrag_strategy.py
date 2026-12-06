@@ -616,7 +616,8 @@ class TestEDragStrategy(unittest.TestCase):
         fake_reader.read_destruction_percentage.return_value = 74  # >= 70% objetivo cumplido antes de oleada 2
         self.strategy._damage_reader = fake_reader
 
-        ok = self.strategy.execute_attack()
+        with unittest.mock.patch.dict(SETTINGS["attack"], {"event_spam_mode": False}):
+            ok = self.strategy.execute_attack()
         self.assertTrue(ok)
         self.assertTrue(self.strategy._early_exit_triggered)
         self.assertTrue(self.strategy._allow_early_surrender)
@@ -851,6 +852,115 @@ class TestEDragStrategy(unittest.TestCase):
             abort_none, reason_none = self.strategy.should_abort_attack(self.dummy_screen, elapsed_sec=7.0)
         self.assertFalse(abort_none)
         self.assertEqual(reason_none, "")
+
+    def test_event_spam_mode_config_template_and_routing(self):
+        """Verifica que event_spam_mode=False conserva sneaky_farming y True reutiliza EDrag con template de evento."""
+        event_tpl = SETTINGS.get("attack", {}).get(
+            "event_troop_template", "templates/events/christmas/yeti_nevado.png"
+        )
+        self.assertTrue(os.path.exists(event_tpl), f"Falta template de evento: {event_tpl}")
+        loaded = self.vision._load_template(event_tpl)
+        self.assertIsNotNone(loaded, "Vision debe poder cargar y cachear el template de evento")
+
+        army = ArmyChecker(self.vision)
+        # Por defecto (event_spam_mode=False) no altera sneaky_farming
+        with unittest.mock.patch.dict(SETTINGS["attack"], {"attack_strategy": "sneaky_farming", "event_spam_mode": False}):
+            self.assertEqual(army.detect_active_army_type(self.dummy_screen), "sneaky_farming")
+
+        # Con event_spam_mode=True enruta a edrag_rush tanto desde sneaky_farming como desde edrag_rush
+        for base_strategy in ("sneaky_farming", "edrag_rush"):
+            with unittest.mock.patch.dict(SETTINGS["attack"], {"attack_strategy": base_strategy, "event_spam_mode": True}):
+                self.assertEqual(army.detect_active_army_type(self.dummy_screen), "edrag_rush")
+
+    def test_event_spam_mode_execute_attack_uses_event_troop_slot(self):
+        """Verifica que EDragStrategy.execute_attack usa find_event_troop_in_battle_bar cuando event_spam_mode=True."""
+        army = self.strategy.army
+        army.find_event_troop_in_battle_bar = MagicMock(return_value=(515, 955))
+        army.find_edrag_in_battle_bar = MagicMock(return_value=None)
+        army.find_haste_spell_in_battle_bar = MagicMock(return_value=(1480, 960))
+        army.find_rage_spell_in_battle_bar = MagicMock(return_value=None)
+        army.find_all_heroes_in_battle_bar = MagicMock(return_value={"king": (725, 960)})
+
+        custom_tpl = "templates/events/christmas/yeti_nevado.png"
+        for base_strategy in ("sneaky_farming", "edrag_rush"):
+            self.mock_device.reset_mock()
+            army.find_event_troop_in_battle_bar.reset_mock()
+            with unittest.mock.patch.dict(
+                SETTINGS["attack"],
+                {"attack_strategy": base_strategy, "event_spam_mode": True, "event_troop_template": custom_tpl},
+            ):
+                success = self.strategy.execute_attack()
+
+            self.assertTrue(success)
+            army.find_event_troop_in_battle_bar.assert_called_once_with(self.dummy_screen, template_path=custom_tpl)
+            tap_points = [(c[0][0], c[0][1]) for c in self.mock_device.tap.call_args_list if len(c[0]) >= 2]
+            self.assertIn((515, 955), tap_points)
+            self.assertNotIn((407, 955), tap_points)
+            self.mock_device.stroke_points.assert_called_once()
+
+        # Si aparecen tanto Super Yetis como E-Drags en la barra, despliega ambos
+        self.mock_device.reset_mock()
+        army.find_edrag_in_battle_bar = MagicMock(return_value=(407, 955))
+        with unittest.mock.patch.dict(
+            SETTINGS["attack"],
+            {"attack_strategy": "edrag_rush", "event_spam_mode": True, "event_troop_template": custom_tpl},
+        ):
+            success_both = self.strategy.execute_attack()
+        self.assertTrue(success_both)
+        tap_points_both = [(c[0][0], c[0][1]) for c in self.mock_device.tap.call_args_list if len(c[0]) >= 2]
+        self.assertIn((515, 955), tap_points_both)
+        self.assertIn((407, 955), tap_points_both)
+        self.assertEqual(self.mock_device.stroke_points.call_count, 2)
+
+    def test_event_spam_mode_exits_on_two_consecutive_20pct_loot_readings_ignoring_destruction(self):
+        """En event_spam_mode=True ignora % de destrucción y cierra tras 2 lecturas <= 20% del botín inicial."""
+        import tempfile
+        from core.state_machine import ClashStateMachine, BotState
+        from core.telemetry import Telemetry
+        from core.circuit_breaker import CircuitBreaker
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tel = Telemetry(db_path=os.path.join(tmpdir, "tel.db"))
+            cb = CircuitBreaker(threshold=3, fails_dir=os.path.join(tmpdir, "fails"), safe_pause_sec=0)
+            sm = ClashStateMachine(
+                self.mock_device,
+                self.vision,
+                telemetry=tel,
+                circuit_breaker=cb,
+                human_breaks={"enabled": False},
+            )
+            sm.active_army_type = "edrag_rush"
+            sm.edrag_deployer = self.strategy
+            sm.edrag_deployer._early_exit_triggered = False
+            sm.edrag_deployer._combat_deploy_start_ts = 100.0
+            sm._attack_in_progress = True
+            sm._attack_start_mono = 100.0
+            sm._attack_strategy = "edrag_rush"
+            sm._attack_offered_loot = {"gold": 1_000_000, "elixir": 1_000_000, "dark_elixir": 10_000}
+            sm.state = BotState.WAITING_BATTLE_END
+
+            sm.vision.find_any = MagicMock(return_value=None)
+            # Destrucción alta (85% >= 70%) NO debe cerrar en event_spam_mode
+            sm.damage_reader.read_destruction_percentage = MagicMock(return_value=85)
+            # Lectura 1: 500k+500k (50%), Lectura 2: 200k+200k (20% -> streak=1), Lectura 3: 180k+180k (18% -> streak=2 -> cierra)
+            sm.reader.read_enemy_loot = MagicMock(side_effect=[
+                {"gold": 500_000, "elixir": 500_000, "dark_elixir": 5_000},
+                {"gold": 200_000, "elixir": 200_000, "dark_elixir": 2_000},
+                {"gold": 180_000, "elixir": 180_000, "dark_elixir": 1_500},
+            ])
+            sm.finish_battle_sequence = MagicMock()
+
+            with unittest.mock.patch.dict(
+                SETTINGS["attack"],
+                {"event_spam_mode": True, "event_spam_max_remaining_loot_pct": 0.20},
+            ), unittest.mock.patch("core.state_machine.time.sleep", return_value=None), \
+               unittest.mock.patch("core.state_machine.time.monotonic", return_value=101.0):
+                sm._tick()
+
+            self.assertEqual(sm.state, BotState.COLLECTING_LOOT)
+            self.assertEqual(sm._attack_end_reason, "event_loot_threshold")
+            self.assertEqual(sm.reader.read_enemy_loot.call_count, 3)
+            sm.finish_battle_sequence.assert_called_once_with(allow_surrender=True)
 
 
 if __name__ == "__main__":
