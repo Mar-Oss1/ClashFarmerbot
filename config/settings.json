@@ -129,7 +129,7 @@
     "fast_deploy_enabled": true,
     "fast_tap_hold_min_sec": 0.025,
     "fast_tap_hold_max_sec": 0.045,
-    "hold_burst_base_sec": 0.45,
+    "hold_burst_base_sec": 0.62,
     "hold_burst_jitter_px": 10,
     "min_remaining_loot_for_flank_pan": 220000,
     "skip_exterior_settle_min_loot": 1300000,
@@ -374,5 +374,8 @@
   "circuit_breaker": {
     "max_consecutive_failures": 3,
     "safe_pause_sec": 5
+  },
+  "perf": {
+    "parallel_perception": false
   }
 }

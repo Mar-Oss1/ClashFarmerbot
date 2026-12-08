@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from core.logger import get_logger
+from core.perf import perf_span
 from core.config import SETTINGS, PROJECT_ROOT
 
 log = get_logger("yolo_detector")
@@ -236,14 +237,15 @@ class YoloDetector:
                 return self._dedup_overlapping(detections, iou_thresh=0.55)
 
             # Backend principal con ONNX
-            padded, scale, (pad_w, pad_h) = self._letterbox(orig_img)
-            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-            blob = rgb.astype(np.float32) / 255.0
-            blob = np.transpose(blob, (2, 0, 1))
-            blob = np.expand_dims(blob, axis=0)
+            with perf_span("detector.yolo"):
+                padded, scale, (pad_w, pad_h) = self._letterbox(orig_img)
+                rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+                blob = rgb.astype(np.float32) / 255.0
+                blob = np.transpose(blob, (2, 0, 1))
+                blob = np.expand_dims(blob, axis=0)
 
-            outputs = self.session.run(None, {self.input_name: blob})
-            preds = outputs[0]  # Shape: (1, 4 + nc, num_candidates)
+                outputs = self.session.run(None, {self.input_name: blob})
+                preds = outputs[0]  # Shape: (1, 4 + nc, num_candidates)
 
             preds = np.transpose(preds[0], (1, 0))  # (num_candidates, 4 + nc)
             boxes = preds[:, :4]

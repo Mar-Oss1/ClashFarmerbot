@@ -13,6 +13,7 @@ from PIL import Image
 
 from core.config import DEVICE_SERIAL, APP_PACKAGE, SETTINGS
 from core.logger import get_logger
+from core.perf import perf_span
 from humanizer.behavior import HumanBehavior
 
 log = get_logger("device")
@@ -112,7 +113,8 @@ class Device:
 
         for intento in range(_MAX_RECONNECT):
             try:
-                img = self.d.screenshot(format=fmt)
+                with perf_span("device.screenshot"):
+                    img = self.d.screenshot(format=fmt)
                 if isinstance(img, np.ndarray) and img.ndim >= 2 and img.shape[1] > 0:
                     self.height, self.width = img.shape[:2]
                 if out_path is not None:
@@ -139,7 +141,8 @@ class Device:
             tx, ty = HumanBehavior.jitter_point(tx, ty)
         for intento in range(_MAX_RECONNECT):
             try:
-                self.d.click(tx, ty)
+                with perf_span("device.tap"):
+                    self.d.click(tx, ty)
                 return
             except Exception as e:
                 log.warning("Error en tap(%d, %d): %s", tx, ty, e)
@@ -166,9 +169,10 @@ class Device:
         hi = float(atk_cfg.get("fast_tap_hold_max_sec", 0.045))
         hold_sec = random.uniform(max(0.01, lo), max(lo, hi))
         try:
-            self.d.touch.down(tx, ty)
-            time.sleep(hold_sec)
-            self.d.touch.up(tx, ty)
+            with perf_span("device.fast_tap"):
+                self.d.touch.down(tx, ty)
+                time.sleep(hold_sec)
+                self.d.touch.up(tx, ty)
         except Exception as e:
             log.debug("fast_tap fallback a tap(%d, %d): %s", tx, ty, e)
             self.tap(tx, ty, humanize=False)
@@ -198,18 +202,19 @@ class Device:
         step_sec = total_sec / float(moves + 1)
         cur_x, cur_y = tx, ty
         try:
-            self.d.touch.down(cur_x, cur_y)
-            try:
-                time.sleep(step_sec)
-                for _ in range(moves):
-                    dx = random.choice((-1, 1)) * random.randint(6, max_jit)
-                    dy = random.choice((-1, 1)) * random.randint(6, max_jit)
-                    cur_x = max(0, cur_x + dx)
-                    cur_y = max(0, cur_y + dy)
-                    self.d.touch.move(cur_x, cur_y)
+            with perf_span("device.hold_burst"):
+                self.d.touch.down(cur_x, cur_y)
+                try:
                     time.sleep(step_sec)
-            finally:
-                self.d.touch.up(cur_x, cur_y)
+                    for _ in range(moves):
+                        dx = random.choice((-1, 1)) * random.randint(6, max_jit)
+                        dy = random.choice((-1, 1)) * random.randint(6, max_jit)
+                        cur_x = max(0, cur_x + dx)
+                        cur_y = max(0, cur_y + dy)
+                        self.d.touch.move(cur_x, cur_y)
+                        time.sleep(step_sec)
+                finally:
+                    self.d.touch.up(cur_x, cur_y)
         except Exception as e:
             log.debug("hold_burst fallback a taps(%d, %d): %s", tx, ty, e)
             for _ in range(n):
@@ -391,7 +396,8 @@ class Device:
         x2 = int(round(p2[0] * self.width))
         y2 = int(round(p2[1] * self.height))
 
-        self.swipe(x1, y1, x2, y2, duration=duration_ms / 1000.0)
+        with perf_span("device.pan_flank"):
+            self.swipe(x1, y1, x2, y2, duration=duration_ms / 1000.0)
 
     def wait_camera_settled(self, timeout=2.5, interval=0.10, max_shift=0.8, max_diff=25.0, need=2) -> bool:
         prev, ok, t0 = None, 0, time.monotonic()
@@ -425,36 +431,37 @@ class Device:
         cam_cfg = SETTINGS.get("camera", {}) if isinstance(SETTINGS, dict) else {}
         use_settle_check = bool(cam_cfg.get("use_frame_settle_check", False))
         log.info("🔍 Ejecutando Zoom Out centrado en zona segura...")
-        if not use_settle_check:
+        with perf_span("device.zoom_out"):
+            if not use_settle_check:
+                try:
+                    self.d.pinch_in(percent=90, steps=40)
+                except Exception:
+                    try:
+                        self.d().pinch_in(percent=90, steps=40)
+                    except Exception as e2:
+                        log.warning("Pinch_in global falló (%s).", e2)
+                lo = float(cam_cfg.get("pan_settle_min_sec", 0.28))
+                hi = float(cam_cfg.get("pan_settle_max_sec", 0.42))
+                HumanBehavior.sleep_range(lo, max(lo, hi))
+                log.info("🔍 Zoom Out finalizado (settle ágil).")
+                return
+
             try:
-                self.d.pinch_in(percent=90, steps=40)
+                self.d.pinch_in(percent=85, steps=35)
             except Exception:
                 try:
-                    self.d().pinch_in(percent=90, steps=40)
+                    self.d().pinch_in(percent=85, steps=35)
                 except Exception as e2:
                     log.warning("Pinch_in global falló (%s).", e2)
-            lo = float(cam_cfg.get("pan_settle_min_sec", 0.28))
-            hi = float(cam_cfg.get("pan_settle_max_sec", 0.42))
-            HumanBehavior.sleep_range(lo, max(lo, hi))
-            log.info("🔍 Zoom Out finalizado (settle ágil).")
-            return
-
-        try:
-            self.d.pinch_in(percent=85, steps=35)
-        except Exception:
+            time.sleep(0.35)
+            # Segundo pinch suave de confirmación para asegurar encuadre total sin zonas recortadas
             try:
-                self.d().pinch_in(percent=85, steps=35)
-            except Exception as e2:
-                log.warning("Pinch_in global falló (%s).", e2)
-        time.sleep(0.35)
-        # Segundo pinch suave de confirmación para asegurar encuadre total sin zonas recortadas
-        try:
-            self.d.pinch_in(percent=65, steps=25)
-        except Exception:
-            pass
-        time.sleep(0.5)
-        self.wait_camera_settled(timeout=2.0)
-        log.info("🔍 Zoom Out finalizado y mapa estabilizado.")
+                self.d.pinch_in(percent=65, steps=25)
+            except Exception:
+                pass
+            time.sleep(0.5)
+            self.wait_camera_settled(timeout=2.0)
+            log.info("🔍 Zoom Out finalizado y mapa estabilizado.")
 
     def zoom_half(self):
         """

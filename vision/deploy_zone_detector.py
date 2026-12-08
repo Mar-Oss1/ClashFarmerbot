@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from core.logger import get_logger
+from core.perf import perf_span
 from core.config import PROJECT_ROOT, SETTINGS
 
 log = get_logger("deploy_zone_detector")
@@ -167,6 +168,10 @@ class DeployZoneDetector:
           - 1: Área de no-despliegue (prohibido desplegar / interior de aldea)
           - 0: Área legal de despliegue (césped exterior / huecos legales)
         """
+        with perf_span("detector.deploy_zone"):
+            return self._predict_mask_impl(screenshot)
+
+    def _predict_mask_impl(self, screenshot: np.ndarray) -> Optional[np.ndarray]:
         if not self._ready or screenshot is None:
             return None
 

@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from core.logger import get_logger
+from core.perf import perf_span
 from core.config import PROJECT_ROOT, SETTINGS
 
 log = get_logger("wall_seg_detector")
@@ -176,6 +177,15 @@ class WallSegDetector:
         en la resolución original del frame.
         Aplica la máscara de HUD de batalla y bordes.
         """
+        with perf_span("detector.wall_seg"):
+            return self._predict_impl(frame_bgr, detections=detections, deploy_zone_mask=deploy_zone_mask)
+
+    def _predict_impl(
+        self,
+        frame_bgr: np.ndarray,
+        detections: list | None = None,
+        deploy_zone_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
         if frame_bgr is None or frame_bgr.size == 0:
             return np.zeros((1, 1), dtype=np.uint8)
 

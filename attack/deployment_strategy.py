@@ -28,6 +28,7 @@ from attack.jump_planner import (
 )
 from humanizer.behavior import HumanBehavior
 from core.logger import get_logger
+from core.perf import begin_attack_perf, end_attack_perf, perf_span
 from typing import Optional
 
 
@@ -1254,18 +1255,19 @@ class DeploymentStrategy:
             return False
 
         cur_screen = screen
-        if cur_screen is None:
-            try:
-                cur_screen = self.device.screenshot()
-            except Exception:
-                cur_screen = None
-        if cur_screen is None or not isinstance(cur_screen, np.ndarray) or cur_screen.size == 0:
-            return False
+        with perf_span("ocr.interzone_loot"):
+            if cur_screen is None:
+                try:
+                    cur_screen = self.device.screenshot()
+                except Exception:
+                    cur_screen = None
+            if cur_screen is None or not isinstance(cur_screen, np.ndarray) or cur_screen.size == 0:
+                return False
 
-        try:
-            loot = self._get_resource_reader().read_enemy_loot(cur_screen)
-        except Exception:
-            return False
+            try:
+                loot = self._get_resource_reader().read_enemy_loot(cur_screen)
+            except Exception:
+                return False
         if not is_loot_known(loot):
             return False
 
@@ -2017,36 +2019,37 @@ class DeploymentStrategy:
         """
         if center_img is None or pan_img is None:
             return None
-        h, w = center_img.shape[:2]
-        # Parche de referencia en el centro de pan_img (100% terreno de aldea, 0% HUD)
-        tx1, ty1, tx2, ty2 = int(w * 0.36), int(h * 0.34), int(w * 0.64), int(h * 0.66)
-        tpl = cv2.cvtColor(pan_img[ty1:ty2, tx1:tx2], cv2.COLOR_BGR2GRAY)
-        if (
-            center_img.shape == pan_img.shape
-            and float(np.std(tpl)) > 1.0
-            and np.array_equal(center_img, pan_img)
-        ):
-            return (0, 0)
+        with perf_span("cv.camera_shift"):
+            h, w = center_img.shape[:2]
+            # Parche de referencia en el centro de pan_img (100% terreno de aldea, 0% HUD)
+            tx1, ty1, tx2, ty2 = int(w * 0.36), int(h * 0.34), int(w * 0.64), int(h * 0.66)
+            tpl = cv2.cvtColor(pan_img[ty1:ty2, tx1:tx2], cv2.COLOR_BGR2GRAY)
+            if (
+                center_img.shape == pan_img.shape
+                and float(np.std(tpl)) > 1.0
+                and np.array_equal(center_img, pan_img)
+            ):
+                return (0, 0)
 
-        # Área de búsqueda en center_img (excluyendo HUD superior e inferior)
-        sy1, sy2 = int(h * 0.08), int(h * 0.88)
-        search_roi = cv2.cvtColor(center_img[sy1:sy2, :], cv2.COLOR_BGR2GRAY)
-        if float(np.std(tpl)) < 2.0 or float(np.std(search_roi)) < 2.0:
-            return None
+            # Área de búsqueda en center_img (excluyendo HUD superior e inferior)
+            sy1, sy2 = int(h * 0.08), int(h * 0.88)
+            search_roi = cv2.cvtColor(center_img[sy1:sy2, :], cv2.COLOR_BGR2GRAY)
+            if float(np.std(tpl)) < 2.0 or float(np.std(search_roi)) < 2.0:
+                return None
 
-        res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
-        if max_val < 0.65:
-            log.warning("⚠️ Costura descartada por baja correlación (score=%.2f < 0.65)", max_val)
-            return None
+            if max_val < 0.65:
+                log.warning("⚠️ Costura descartada por baja correlación (score=%.2f < 0.65)", max_val)
+                return None
 
-        matched_x = int(max_loc[0])
-        matched_y = int(max_loc[1] + sy1)
+            matched_x = int(max_loc[0])
+            matched_y = int(max_loc[1] + sy1)
 
-        dx = matched_x - tx1
-        dy = matched_y - ty1
-        return dx, dy
+            dx = matched_x - tx1
+            dy = matched_y - ty1
+            return dx, dy
 
     @staticmethod
     def _translate_point_by_shift(pt: tuple[float, float], dx: int, dy: int) -> tuple[int, int]:
@@ -2338,18 +2341,19 @@ class DeploymentStrategy:
         return (tx, ty), mask
 
     def _wait_after_pan(self, fallback_sec: float = 0.35):
-        cam_cfg = SETTINGS.get("camera", {}) if isinstance(SETTINGS, dict) else {}
-        use_settle_check = bool(cam_cfg.get("use_frame_settle_check", False))
-        if use_settle_check and not getattr(self.device, "is_mock", False) and hasattr(self.device, "wait_camera_settled"):
-            settled = self.device.wait_camera_settled(timeout=1.2, max_shift=0.8, max_diff=25.0, need=2)
-            if not settled:
-                HumanBehavior.sleep_jittered(0.35, spread=0.15)
-        elif not getattr(self.device, "is_mock", False):
-            lo = float(cam_cfg.get("pan_settle_min_sec", 0.28))
-            hi = float(cam_cfg.get("pan_settle_max_sec", 0.42))
-            HumanBehavior.sleep_range(lo, max(lo, hi))
-        else:
-            HumanBehavior.sleep_jittered(fallback_sec, spread=0.15)
+        with perf_span("zone.pan_wait"):
+            cam_cfg = SETTINGS.get("camera", {}) if isinstance(SETTINGS, dict) else {}
+            use_settle_check = bool(cam_cfg.get("use_frame_settle_check", False))
+            if use_settle_check and not getattr(self.device, "is_mock", False) and hasattr(self.device, "wait_camera_settled"):
+                settled = self.device.wait_camera_settled(timeout=1.2, max_shift=0.8, max_diff=25.0, need=2)
+                if not settled:
+                    HumanBehavior.sleep_jittered(0.35, spread=0.15)
+            elif not getattr(self.device, "is_mock", False):
+                lo = float(cam_cfg.get("pan_settle_min_sec", 0.28))
+                hi = float(cam_cfg.get("pan_settle_max_sec", 0.42))
+                HumanBehavior.sleep_range(lo, max(lo, hi))
+            else:
+                HumanBehavior.sleep_jittered(fallback_sec, spread=0.15)
 
     def _survey_and_analyze_village(self) -> tuple[any, list[Detection], any]:
         """
@@ -3272,7 +3276,8 @@ class DeploymentStrategy:
         if precomputed_green is not None and precomputed_red is not None:
             red_contour, green_contour = precomputed_red, precomputed_green
         else:
-            red_contour, green_contour = detect_village_boundary(screen, detections=valid_dets, mode=mode, zone_name=zone_name)
+            with perf_span("zone.boundary"):
+                red_contour, green_contour = detect_village_boundary(screen, detections=valid_dets, mode=mode, zone_name=zone_name)
             self._cached_red_contour = red_contour
             self._cached_green_contour = green_contour
 
@@ -3314,15 +3319,16 @@ class DeploymentStrategy:
             and self._troop_inventory.get("swb", 0) <= 0
             and not projected_active_jumps
         )
-        acc_res, acc_map = self._classify_zone_accessibility(
-            screen=screen,
-            detections=valid_dets,
-            clean_mask=clean_mask,
-            zone_name=zone_key,
-            precomputed_wall_mask=precomputed_wall_mask,
-            skip_wall_seg=skip_wall_seg,
-            projected_active_jumps=projected_active_jumps,
-        )
+        with perf_span("zone.accessibility"):
+            acc_res, acc_map = self._classify_zone_accessibility(
+                screen=screen,
+                detections=valid_dets,
+                clean_mask=clean_mask,
+                zone_name=zone_key,
+                precomputed_wall_mask=precomputed_wall_mask,
+                skip_wall_seg=skip_wall_seg,
+                projected_active_jumps=projected_active_jumps,
+            )
 
         prev_zone_screen = getattr(self, "_active_zone_screen", None)
         self._active_zone_screen = screen
@@ -4652,6 +4658,7 @@ class DeploymentStrategy:
         self._active_jumps = []
         self._cast_spells_log = []
 
+        perf_collector = begin_attack_perf()
         try:
             res = self._execute_attack_body()
             try:
@@ -4662,14 +4669,17 @@ class DeploymentStrategy:
             return res
         finally:
             self._in_execute_attack = False
+            end_attack_perf(perf_collector, emit_log=True)
 
     def _execute_attack_body(self) -> bool:
 
         # 1. Reconocimiento y análisis completo de la aldea antes de soltar hechizos o tropas
-        screen_centered, detections, green_hull = self._survey_and_analyze_village()
+        with perf_span("attack.recon"):
+            screen_centered, detections, green_hull = self._survey_and_analyze_village()
 
         if hasattr(self.army, "scan_battle_bar") and screen_centered is not None:
-            self._battle_slots = self.army.scan_battle_bar(screen_centered)
+            with perf_span("attack.scan_battle_bar"):
+                self._battle_slots = self.army.scan_battle_bar(screen_centered)
 
         # 2. Modo de despliegue seleccionado en settings
         deploy_mode = SETTINGS.get("attack", {}).get("deployment_mode", "targeted_corridors")

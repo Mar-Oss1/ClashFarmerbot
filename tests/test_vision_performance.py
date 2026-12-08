@@ -284,6 +284,46 @@ class TestVisionPerformance(unittest.TestCase):
             with patch("core.vision.cv2.cvtColor", side_effect=AssertionError("No debe llamar cvtColor con screen_gray 2D")):
                 v.find_template(frame_bgr, tpl_path, zona="COMPLETA", screen_gray=pre_gray)
 
+    def test_09_perf_span_accumulation_summary_and_no_db_io(self):
+        """Verifica core/perf.py: acumula spans, emite resumen y no toca telemetry.db."""
+        import logging
+        import sqlite3
+        from unittest.mock import patch
+        from core.config import SETTINGS
+        from core.perf import begin_attack_perf, end_attack_perf, get_active_perf, perf_span
+
+        self.assertFalse(
+            bool(SETTINGS.get("perf", {}).get("parallel_perception", False)),
+            "perf.parallel_perception debe iniciar en false por defecto",
+        )
+
+        # Sin collector activo, perf_span es no-op
+        end_attack_perf(emit_log=False)
+        self.assertIsNone(get_active_perf())
+        with perf_span("noop.span"):
+            pass
+
+        with patch.object(sqlite3, "connect", side_effect=AssertionError("core/perf.py no debe abrir SQLite")):
+            collector = begin_attack_perf()
+            self.assertIs(get_active_perf(), collector)
+
+            with perf_span("detector.yolo"):
+                time.sleep(0.005)
+            with perf_span("detector.yolo"):
+                time.sleep(0.005)
+            with perf_span("cv.camera_shift"):
+                time.sleep(0.002)
+
+            perf_logger = logging.getLogger("clashbot.perf")
+            with self.assertLogs(perf_logger, level="INFO") as cm:
+                summary = end_attack_perf(collector, emit_log=True)
+
+        self.assertIsNone(get_active_perf())
+        self.assertEqual(summary["detector.yolo"]["count"], 2)
+        self.assertGreaterEqual(summary["detector.yolo"]["total_ms"], 5.0)
+        self.assertEqual(summary["cv.camera_shift"]["count"], 1)
+        self.assertTrue(any("⏱️ perf |" in msg and "detector.yolo=" in msg for msg in cm.output))
+
 
 if __name__ == "__main__":
     unittest.main()
