@@ -1810,6 +1810,79 @@ class TestFase2ASettleAndFlankROI(unittest.TestCase):
         self.assertEqual(dev.hold_burst.call_args.kwargs.get("count"), 6)
         self.assertEqual(dev.fast_tap.call_count, 2)
 
+    def test_f1_cached_cv_ops_preserves_legal_drop_verdicts_and_sanitized_mask(self):
+        """F1: perf.cache_cv_ops=True produce los mismos drops que False y cachea _sanitize_deploy_mask."""
+        import random
+        import cv2
+        from attack.deployment_strategy import clear_cv_caches, _sanitize_deploy_mask
+
+        screen = np.full((1080, 2400, 3), 50, dtype=np.uint8)
+        clean_mask = np.zeros((1080, 2400), dtype=np.uint8)
+        clean_mask[320:680, 850:1550] = 1
+
+        targets = [
+            Detection("storage_gold", 0.95, (720, 480, 770, 530), (745, 505)),
+            Detection("collector_gold", 0.95, (720, 320, 770, 370), (745, 345)),
+        ]
+        green_rect = np.array([[650, 200], [1750, 200], [1750, 750], [650, 750]], dtype=np.int32)
+        red_rect = np.array([[850, 320], [1550, 320], [1550, 680], [850, 680]], dtype=np.int32)
+
+        def _run(cache_enabled: bool):
+            dev = MagicMock()
+            dev.is_mock = True
+            dev.width = 2400
+            dev.height = 1080
+            dev.screenshot.return_value = screen
+            army = MagicMock()
+            army.find_goblin_in_battle_bar.return_value = (450, 990)
+            strat = DeploymentStrategy(dev, MagicMock(), army)
+            strat._troop_inventory = {"goblins": 40, "swb": 0, "jump": 0, "haste": 0}
+            strat._initial_troop_inventory = dict(strat._troop_inventory)
+            drops_log = []
+            cfg = {
+                "attack": {
+                    "fast_deploy_enabled": True,
+                    "max_deploy_dist_tier0_px": 600,
+                    "use_super_wall_breakers": False,
+                    "use_heroes": False,
+                    "haste_per_breach": 0,
+                    "verify_red_zone_bounce": False,
+                    "boundary_detection_mode": "canonical_diamond",
+                },
+                "perf": {"cache_cv_ops": cache_enabled},
+            }
+            random.seed(42)
+            with patch("attack.deployment_strategy.SETTINGS", cfg), \
+                 patch("attack.deployment_strategy.get_detector", return_value=MagicMock(is_ready=lambda: True)), \
+                 patch.object(strat, "_resolve_deploy_mask_for_screen", return_value=(clean_mask, None)), \
+                 patch("time.sleep"):
+                deployed, unreached = strat._execute_single_zone_quota_deploy(
+                    zone_name="CENTRO",
+                    deployed_drops_log=drops_log,
+                    skip_spells=True,
+                    precomputed_screen=screen,
+                    precomputed_detections=targets,
+                    precomputed_green=green_rect,
+                    precomputed_red=red_rect,
+                )
+            return deployed, len(unreached), drops_log
+
+        clear_cv_caches()
+        res_off = _run(False)
+        clear_cv_caches()
+        res_on = _run(True)
+        self.assertEqual(res_off, res_on)
+
+        # Verificar caché de _sanitize_deploy_mask
+        clear_cv_caches()
+        with patch("attack.deployment_strategy.SETTINGS", {"perf": {"cache_cv_ops": True}}):
+            with patch("attack.deployment_strategy.cv2.distanceTransform", wraps=cv2.distanceTransform) as spy_dt:
+                r1 = _sanitize_deploy_mask(clean_mask)
+                r2 = _sanitize_deploy_mask(clean_mask.copy())
+                self.assertIsNotNone(r1)
+                self.assertIs(r1, r2)
+                self.assertEqual(spy_dt.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

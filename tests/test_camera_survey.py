@@ -408,6 +408,39 @@ class TestCameraSurveyTier4(unittest.TestCase):
         has_west = "Flanco Oeste" in code or "swipe 600 540 1800 540" in code or "swipe 750 540 1650 540" in code
         self.assertTrue(has_west, "West swipe is present in deployment_strategy.py")
 
+    def test_f1_camera_shift_memoization_and_invalidation(self):
+        """F1: _compute_exact_camera_shift memoiza por fingerprint e invalida al cambiar de frame."""
+        from unittest.mock import patch
+        import cv2
+        from attack.deployment_strategy import DeploymentStrategy, clear_cv_caches
+
+        rng = np.random.default_rng(123)
+        base = rng.integers(30, 220, size=(360, 640, 3), dtype=np.uint8)
+        # Simular paneo: pan_1 muestra región desplazada (-24, 16) respecto a base
+        dx_true, dy_true = 24, -16
+        pan_1 = np.zeros_like(base)
+        pan_1[16:, :640 - 24] = base[:360 - 16, 24:]
+        pan_2 = np.zeros_like(base)
+        pan_2[20:, :640 - 10] = base[:360 - 20, 10:]
+
+        clear_cv_caches()
+        with patch("attack.deployment_strategy.SETTINGS", {"perf": {"cache_cv_ops": False}}):
+            shift_uncached = DeploymentStrategy._compute_exact_camera_shift(base, pan_1)
+        self.assertEqual(shift_uncached, (dx_true, dy_true))
+
+        clear_cv_caches()
+        with patch("attack.deployment_strategy.SETTINGS", {"perf": {"cache_cv_ops": True}}):
+            with patch("attack.deployment_strategy.cv2.matchTemplate", wraps=cv2.matchTemplate) as spy_mt:
+                s1 = DeploymentStrategy._compute_exact_camera_shift(base, pan_1)
+                s2 = DeploymentStrategy._compute_exact_camera_shift(base, pan_1)
+                self.assertEqual(s1, shift_uncached)
+                self.assertEqual(s2, shift_uncached)
+                self.assertEqual(spy_mt.call_count, 1, "La segunda llamada con los mismos frames debe usar caché LRU")
+
+                s3 = DeploymentStrategy._compute_exact_camera_shift(base, pan_2)
+                self.assertEqual(s3, (10, -20))
+                self.assertEqual(spy_mt.call_count, 2, "Un frame distinto debe invalidar/perder caché y recalcular")
+
 
 if __name__ == "__main__":
     unittest.main()

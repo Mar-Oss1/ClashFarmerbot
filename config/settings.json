@@ -376,6 +376,7 @@
     "safe_pause_sec": 5
   },
   "perf": {
-    "parallel_perception": false
+    "parallel_perception": false,
+    "cache_cv_ops": false
   }
 }

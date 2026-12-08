@@ -8,9 +8,12 @@ Estrategia de ataque con barridos calibrados según el flujo:
 5. Barrido del flanco opuesto extendido.
 6. Separación deliberada entre cada acción para garantizar detección confiable.
 """
+from collections import OrderedDict
 import math
 import random
+import threading
 import time
+import zlib
 import cv2
 import numpy as np
 from core.config import SETTINGS
@@ -33,6 +36,30 @@ from typing import Optional
 
 
 log = get_logger("deployment")
+
+_CV_CACHE_LOCK = threading.Lock()
+_CAMERA_SHIFT_CACHE: OrderedDict[tuple, tuple[int, int] | None] = OrderedDict()
+_SANITIZE_MASK_CACHE: OrderedDict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray] | None] = OrderedDict()
+_CACHE_MISSING = object()
+
+
+def _is_cache_cv_ops_enabled() -> bool:
+    return bool(SETTINGS.get("perf", {}).get("cache_cv_ops", False))
+
+
+def _frame_fingerprint(img: np.ndarray | None) -> tuple[tuple[int, ...], str, int] | None:
+    if img is None or not isinstance(img, np.ndarray) or img.size == 0:
+        return None
+    step = 4 if img.size > 200_000 else 1
+    sampled = img[::step, ::step] if (step > 1 and img.ndim >= 2) else img
+    return (tuple(img.shape), str(img.dtype), int(zlib.adler32(np.ascontiguousarray(sampled).tobytes())))
+
+
+def clear_cv_caches() -> None:
+    """Limpia las cachés LRU de operaciones CV (útil en tests)."""
+    with _CV_CACHE_LOCK:
+        _CAMERA_SHIFT_CACHE.clear()
+        _SANITIZE_MASK_CACHE.clear()
 
 
 def is_loot_known(loot: dict | None) -> bool:
@@ -230,10 +257,25 @@ def _sanitize_deploy_mask(deploy_mask: np.ndarray | None) -> tuple[np.ndarray, n
     """
     if deploy_mask is None or not isinstance(deploy_mask, np.ndarray) or deploy_mask.ndim != 2 or deploy_mask.size == 0:
         return None
+
+    use_cache = _is_cache_cv_ops_enabled()
+    cache_key = _frame_fingerprint(deploy_mask) if use_cache else None
+    if use_cache and cache_key is not None:
+        with _CV_CACHE_LOCK:
+            cached = _SANITIZE_MASK_CACHE.get(cache_key, _CACHE_MISSING)
+            if cached is not _CACHE_MISSING:
+                _SANITIZE_MASK_CACHE.move_to_end(cache_key)
+                return cached
+
     h, w = deploy_mask.shape[:2]
     known_mask = deploy_mask != 255
     raw_binary = np.where(deploy_mask == 0, 0, 1).astype(np.uint8)
     if float(np.mean(raw_binary == 0)) < 0.02 or not np.any(raw_binary == 1):
+        if use_cache and cache_key is not None:
+            with _CV_CACHE_LOCK:
+                _SANITIZE_MASK_CACHE[cache_key] = None
+                if len(_SANITIZE_MASK_CACHE) > 4:
+                    _SANITIZE_MASK_CACHE.popitem(last=False)
         return None
 
     try:
@@ -243,10 +285,21 @@ def _sanitize_deploy_mask(deploy_mask: np.ndarray | None) -> tuple[np.ndarray, n
         sanitized = raw_binary
 
     if float(np.mean(sanitized == 0)) < 0.02 or not np.any(sanitized == 1):
+        if use_cache and cache_key is not None:
+            with _CV_CACHE_LOCK:
+                _SANITIZE_MASK_CACHE[cache_key] = None
+                if len(_SANITIZE_MASK_CACHE) > 4:
+                    _SANITIZE_MASK_CACHE.popitem(last=False)
         return None
 
     dist_to_red = cv2.distanceTransform((sanitized == 0).astype(np.uint8), cv2.DIST_L2, 5)
-    return sanitized, known_mask, dist_to_red
+    result = (sanitized, known_mask, dist_to_red)
+    if use_cache and cache_key is not None:
+        with _CV_CACHE_LOCK:
+            _SANITIZE_MASK_CACHE[cache_key] = result
+            if len(_SANITIZE_MASK_CACHE) > 4:
+                _SANITIZE_MASK_CACHE.popitem(last=False)
+    return result
 
 
 def snap_ray_to_deploy_mask_border(
@@ -2020,36 +2073,59 @@ class DeploymentStrategy:
         if center_img is None or pan_img is None:
             return None
         with perf_span("cv.camera_shift"):
+            use_cache = _is_cache_cv_ops_enabled()
+            fp_center = _frame_fingerprint(center_img) if use_cache else None
+            fp_pan = _frame_fingerprint(pan_img) if use_cache else None
+            cache_key = (fp_center, fp_pan) if (use_cache and fp_center is not None and fp_pan is not None) else None
+            if cache_key is not None:
+                with _CV_CACHE_LOCK:
+                    cached_shift = _CAMERA_SHIFT_CACHE.get(cache_key, _CACHE_MISSING)
+                    if cached_shift is not _CACHE_MISSING:
+                        _CAMERA_SHIFT_CACHE.move_to_end(cache_key)
+                        return cached_shift
+
             h, w = center_img.shape[:2]
             # Parche de referencia en el centro de pan_img (100% terreno de aldea, 0% HUD)
             tx1, ty1, tx2, ty2 = int(w * 0.36), int(h * 0.34), int(w * 0.64), int(h * 0.66)
             tpl = cv2.cvtColor(pan_img[ty1:ty2, tx1:tx2], cv2.COLOR_BGR2GRAY)
+            same_frame = (
+                (center_img is pan_img or fp_center == fp_pan)
+                if cache_key is not None
+                else np.array_equal(center_img, pan_img)
+            )
             if (
                 center_img.shape == pan_img.shape
                 and float(np.std(tpl)) > 1.0
-                and np.array_equal(center_img, pan_img)
+                and same_frame
             ):
-                return (0, 0)
+                shift_res: tuple[int, int] | None = (0, 0)
+            else:
+                # Área de búsqueda en center_img (excluyendo HUD superior e inferior)
+                sy1, sy2 = int(h * 0.08), int(h * 0.88)
+                search_roi = cv2.cvtColor(center_img[sy1:sy2, :], cv2.COLOR_BGR2GRAY)
+                if float(np.std(tpl)) < 2.0 or float(np.std(search_roi)) < 2.0:
+                    shift_res = None
+                else:
+                    res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
+                    _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
-            # Área de búsqueda en center_img (excluyendo HUD superior e inferior)
-            sy1, sy2 = int(h * 0.08), int(h * 0.88)
-            search_roi = cv2.cvtColor(center_img[sy1:sy2, :], cv2.COLOR_BGR2GRAY)
-            if float(np.std(tpl)) < 2.0 or float(np.std(search_roi)) < 2.0:
-                return None
+                    if max_val < 0.65:
+                        log.warning("⚠️ Costura descartada por baja correlación (score=%.2f < 0.65)", max_val)
+                        shift_res = None
+                    else:
+                        matched_x = int(max_loc[0])
+                        matched_y = int(max_loc[1] + sy1)
 
-            res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                        dx = matched_x - tx1
+                        dy = matched_y - ty1
+                        shift_res = (dx, dy)
 
-            if max_val < 0.65:
-                log.warning("⚠️ Costura descartada por baja correlación (score=%.2f < 0.65)", max_val)
-                return None
-
-            matched_x = int(max_loc[0])
-            matched_y = int(max_loc[1] + sy1)
-
-            dx = matched_x - tx1
-            dy = matched_y - ty1
-            return dx, dy
+            if cache_key is not None:
+                with _CV_CACHE_LOCK:
+                    _CAMERA_SHIFT_CACHE[cache_key] = shift_res
+                    if len(_CAMERA_SHIFT_CACHE) > 8:
+                        _CAMERA_SHIFT_CACHE.popitem(last=False)
+            return shift_res
 
     @staticmethod
     def _translate_point_by_shift(pt: tuple[float, float], dx: int, dy: int) -> tuple[int, int]:
@@ -2214,7 +2290,15 @@ class DeploymentStrategy:
             if (
                 screen is None
                 or ref_screen is None
-                or (screen.shape == ref_screen.shape and np.array_equal(screen, ref_screen))
+                or screen is ref_screen
+                or (
+                    screen.shape == ref_screen.shape
+                    and (
+                        _frame_fingerprint(screen) == _frame_fingerprint(ref_screen)
+                        if _is_cache_cv_ops_enabled()
+                        else np.array_equal(screen, ref_screen)
+                    )
+                )
             ):
                 return ref_mask, det_ref
 
@@ -3525,14 +3609,19 @@ class DeploymentStrategy:
                 bx1, by1, bx2, by2 = getattr(det, "bbox_xyxy", (0, 0, -1, -1))
                 if (bx1 - 8) <= px <= (bx2 + 8) and (by1 - 8) <= py <= (by2 + 8):
                     return False
-            active_m = override_mask if override_mask is not None else clean_mask
-            active_b = (
-                np.where(active_m == 0, 0, 1).astype(np.uint8)
-                if isinstance(active_m, np.ndarray) and active_m.ndim == 2
-                else None
-            )
+            if _is_cache_cv_ops_enabled() and (override_mask is None or override_mask is clean_mask):
+                active_b = binary_clean_mask
+                active_has_forbidden = has_clean_forbidden
+            else:
+                active_m = override_mask if override_mask is not None else clean_mask
+                active_b = (
+                    np.where(active_m == 0, 0, 1).astype(np.uint8)
+                    if isinstance(active_m, np.ndarray) and active_m.ndim == 2
+                    else None
+                )
+                active_has_forbidden = bool(active_b is not None and np.any(active_b != 0))
             active_d = override_dz if override_dz is not None else dz_live
-            if active_b is not None and np.any(active_b != 0):
+            if active_b is not None and active_has_forbidden:
                 if not (0 <= py < active_b.shape[0] and 0 <= px < active_b.shape[1]):
                     return False
                 if active_b[py, px] != 0:
