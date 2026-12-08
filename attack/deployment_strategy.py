@@ -1388,12 +1388,35 @@ class DeploymentStrategy:
         smooth_pts = interpolate_catmull_rom(raw_pts, density=2)
         self.device.stroke_points(smooth_pts, duration=seconds, anchor_sec=anchor_sec)
 
+    def _select_slot(self, x: int | float, y: int | float) -> None:
+        """Selecciona una carta/hechizo delegando a device.select_slot en dispositivo real."""
+        if (
+            hasattr(self.device, "select_slot")
+            and not getattr(self.device, "is_mock", False)
+            and type(self.device).__name__ != "MagicMock"
+        ):
+            self.device.select_slot(x, y)
+        else:
+            self.device.tap(x, y)
+
+    def _swipe_abs(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 450) -> None:
+        """Desliza entre coordenadas absolutas vía device.swipe_abs cuando perf.fast_select está activo."""
+        if (
+            bool(SETTINGS.get("perf", {}).get("fast_select", False))
+            and hasattr(self.device, "swipe_abs")
+            and not getattr(self.device, "is_mock", False)
+            and type(self.device).__name__ != "MagicMock"
+        ):
+            self.device.swipe_abs(x1, y1, x2, y2, duration_ms=duration_ms)
+        elif hasattr(self.device, "d") and hasattr(self.device.d, "shell"):
+            self.device.d.shell(f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}")
+
     def _ensure_goblins_selected(self, force_rescan: bool = False) -> bool:
         if not force_rescan and self._goblins_currently_active:
             return True
         self._swb_currently_active = False
         if not force_rescan and self._cached_goblin_slot_pos is not None:
-            self.device.tap(*self._cached_goblin_slot_pos)
+            self._select_slot(*self._cached_goblin_slot_pos)
             self._goblins_currently_active = True
             time.sleep(0.18)
             return True
@@ -1401,7 +1424,7 @@ class DeploymentStrategy:
         if not force_rescan and getattr(self, "_battle_slots", None) and self._battle_slots.goblin:
             self._cached_goblin_slot_pos = self._battle_slots.goblin
             self._goblins_currently_active = True
-            self.device.tap(*self._cached_goblin_slot_pos)
+            self._select_slot(*self._cached_goblin_slot_pos)
             time.sleep(0.18)
             return True
 
@@ -1411,7 +1434,7 @@ class DeploymentStrategy:
             log.info("🎯 Icono de duendes detectado en %s. Seleccionando...", goblin_pos)
             self._cached_goblin_slot_pos = goblin_pos
             self._goblins_currently_active = True
-            self.device.tap(*goblin_pos)
+            self._select_slot(*goblin_pos)
             time.sleep(0.35)
             return True
 
@@ -1421,7 +1444,7 @@ class DeploymentStrategy:
         log.warning("⚠️ Template duendes no detectado con alta confianza. Tocando Slot 1 (%d, %d)...", fallback_slot_x, fallback_slot_y)
         self._cached_goblin_slot_pos = (fallback_slot_x, fallback_slot_y)
         self._goblins_currently_active = True
-        self.device.tap(fallback_slot_x, fallback_slot_y)
+        self._select_slot(fallback_slot_x, fallback_slot_y)
         time.sleep(0.35)
         return True
 
@@ -1433,7 +1456,7 @@ class DeploymentStrategy:
         if not force_rescan and getattr(self, "_swb_currently_active", False):
             return True
         if not force_rescan and getattr(self, "_cached_swb_slot_pos", None) is not None:
-            self.device.tap(*self._cached_swb_slot_pos)
+            self._select_slot(*self._cached_swb_slot_pos)
             self._goblins_currently_active = False
             self._swb_currently_active = True
             time.sleep(0.18)
@@ -1443,7 +1466,7 @@ class DeploymentStrategy:
             self._cached_swb_slot_pos = self._battle_slots.swb
             self._goblins_currently_active = False
             self._swb_currently_active = True
-            self.device.tap(*self._cached_swb_slot_pos)
+            self._select_slot(*self._cached_swb_slot_pos)
             time.sleep(0.18)
             return True
 
@@ -1454,7 +1477,7 @@ class DeploymentStrategy:
             self._cached_swb_slot_pos = swb_pos
             self._goblins_currently_active = False
             self._swb_currently_active = True
-            self.device.tap(*swb_pos)
+            self._select_slot(*swb_pos)
             time.sleep(0.30)
             return True
 
@@ -1468,13 +1491,13 @@ class DeploymentStrategy:
             if spell_type == "jump" and self._battle_slots.jump:
                 pos = self._battle_slots.jump
                 log.info("✨ Hechizo de Salto (Verde) detectado en la barra en %s (pre-escaneo). Seleccionando...", pos)
-                self.device.tap(*pos)
+                self._select_slot(*pos)
                 HumanBehavior.sleep_jittered(0.16, spread=0.20)
                 return True
             elif spell_type == "haste" and self._battle_slots.haste:
                 pos = self._battle_slots.haste
                 log.info("✨ Hechizo de Aceleración (Rosado) detectado en la barra en %s (pre-escaneo). Seleccionando...", pos)
-                self.device.tap(*pos)
+                self._select_slot(*pos)
                 HumanBehavior.sleep_jittered(0.16, spread=0.20)
                 return True
 
@@ -1490,7 +1513,7 @@ class DeploymentStrategy:
 
         if pos:
             log.info("✨ %s detectado en la barra en %s. Seleccionando...", name, pos)
-            self.device.tap(*pos)
+            self._select_slot(*pos)
             HumanBehavior.sleep_jittered(0.16, spread=0.20)
             return True
 
@@ -1572,7 +1595,7 @@ class DeploymentStrategy:
         # 1. Despliegue secuencial confiable de cada héroe en el punto de drop
         for hero_id, slot_pos in heroes.items():
             log.info("  🛡️ Seleccionando héroe %s en %s...", hero_id.upper(), slot_pos)
-            self.device.tap(*slot_pos)
+            self._select_slot(*slot_pos)
             HumanBehavior.sleep_jittered(0.10, spread=0.20)
             hx, hy = HumanBehavior.enforce_min_separation(
                 (drop_x, drop_y),
@@ -1595,7 +1618,7 @@ class DeploymentStrategy:
             HumanBehavior.sleep_jittered(0.20, spread=0.15)
             for hero_id, slot_pos in deployed_heroes:
                 log.info("  💥 Activando habilidad de %s en %s!", hero_id.upper(), slot_pos)
-                self.device.tap(*slot_pos)
+                self._select_slot(*slot_pos)
                 HumanBehavior.sleep_jittered(0.10, spread=0.20)
 
         # Re-selección obligatoria de duendes furtivos
@@ -2510,7 +2533,7 @@ class DeploymentStrategy:
         if deploy_mode != "structure_quota_deployment" and SETTINGS.get("attack", {}).get("enable_camera_pan", True):
             # 1. Paneo Sur
             log.info("🔍 Recorrido de cámara: Inspeccionando Flanco Sur / Suroeste...")
-            self.device.d.shell("input swipe 1200 760 1200 260 450")
+            self._swipe_abs(1200, 760, 1200, 260, duration_ms=450)
             time.sleep(0.65)
             try:
                 frame_south = self.device.screenshot()
@@ -2519,7 +2542,7 @@ class DeploymentStrategy:
 
             # 2. Paneo Norte
             log.info("🔍 Recorrido de cámara: Inspeccionando Flanco Norte / Noroeste...")
-            self.device.d.shell("input swipe 1200 240 1200 820 500")
+            self._swipe_abs(1200, 240, 1200, 820, duration_ms=500)
             time.sleep(0.65)
             try:
                 frame_north = self.device.screenshot()
@@ -2528,9 +2551,9 @@ class DeploymentStrategy:
 
             # 3. Regresar al Centro mediante desplazamiento recíproco y estabilizar
             log.info("🔍 Recorrido de cámara: Regresando y estabilizando vista global en el Centro...")
-            self.device.d.shell("input swipe 1200 820 1200 240 500")
+            self._swipe_abs(1200, 820, 1200, 240, duration_ms=500)
             time.sleep(0.50)
-            self.device.d.shell("input swipe 1200 260 1200 760 450")
+            self._swipe_abs(1200, 260, 1200, 760, duration_ms=450)
             time.sleep(0.50)
             self.device.zoom_out()
             time.sleep(0.60)

@@ -177,6 +177,36 @@ class Device:
             log.debug("fast_tap fallback a tap(%d, %d): %s", tx, ty, e)
             self.tap(tx, ty, humanize=False)
 
+    def select_slot(self, x: int | float, y: int | float) -> None:
+        """
+        Selecciona una carta o hechizo en la barra inferior.
+        Con `perf.fast_select=true` usa `fast_tap` (sin `waitForIdle` de `d.click()`)
+        con fallback seguro a `tap()`; con `false` usa `tap()` estándar.
+        """
+        fast_sel = bool((SETTINGS.get("perf", {}) if isinstance(SETTINGS, dict) else {}).get("fast_select", False))
+        if fast_sel and not getattr(self, "is_mock", False) and self.d is not None:
+            self.fast_tap(x, y, humanize=False)
+            return
+        self.tap(x, y, humanize=False)
+
+    def swipe_abs(
+        self,
+        x1: int | float,
+        y1: int | float,
+        x2: int | float,
+        y2: int | float,
+        duration_ms: int = 450,
+    ) -> None:
+        """Desliza entre coordenadas absolutas vía `self.swipe()` sin invocar `d.shell('input swipe')`."""
+        with perf_span("device.swipe_abs"):
+            self.swipe(
+                int(round(x1)),
+                int(round(y1)),
+                int(round(x2)),
+                int(round(y2)),
+                duration=max(0.05, float(duration_ms) / 1000.0),
+            )
+
     def hold_burst(self, x: int | float, y: int | float, count: int = 6, duration: float | None = None):
         """
         Despliegue en ráfaga continua (`touch.down` + 1-2 micro-movimientos de 6-10px + `touch.up`)

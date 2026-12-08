@@ -153,6 +153,40 @@ class TestDeviceAbstraction(unittest.TestCase):
         dev.fast_tap(100, 200)
         dev.tap.assert_called_once_with(100, 200, humanize=False)
 
+    def test_f3_select_slot_fast_and_fallback_and_swipe_abs_no_shell(self):
+        """F3: select_slot usa touch.down/up con fast_select=True (+ fallback a tap) y swipe_abs no usa d.shell."""
+        dev = Device(serial="test")
+        dev.d = MagicMock()
+
+        # fast_select=False -> usa tap (d.click)
+        with patch("core.device.SETTINGS", {"perf": {"fast_select": False}}):
+            dev.select_slot(450, 990)
+        dev.d.click.assert_called_once_with(450, 990)
+        dev.d.touch.down.assert_not_called()
+
+        # fast_select=True -> usa touch.down/up sin d.click
+        dev.d.reset_mock()
+        with patch("core.device.SETTINGS", {"perf": {"fast_select": True}}), \
+             patch("core.device.time.sleep", return_value=None):
+            dev.select_slot(450, 990)
+        dev.d.touch.down.assert_called_once_with(450, 990)
+        dev.d.touch.up.assert_called_once_with(450, 990)
+        dev.d.click.assert_not_called()
+
+        # Fallback seguro a tap si touch.down falla
+        dev.d.reset_mock()
+        dev.d.touch.down.side_effect = RuntimeError("u2 touch err")
+        dev.tap = MagicMock()
+        with patch("core.device.SETTINGS", {"perf": {"fast_select": True}}):
+            dev.select_slot(460, 995)
+        dev.tap.assert_called_once_with(460, 995, humanize=False)
+
+        # swipe_abs delega a d.swipe sin invocar d.shell
+        dev.d.reset_mock()
+        dev.swipe_abs(1200, 760, 1200, 260, duration_ms=450)
+        dev.d.swipe.assert_called_once_with(1200, 760, 1200, 260, duration=0.45)
+        dev.d.shell.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

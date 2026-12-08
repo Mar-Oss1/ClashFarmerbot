@@ -377,6 +377,7 @@
   },
   "perf": {
     "parallel_perception": false,
-    "cache_cv_ops": false
+    "cache_cv_ops": false,
+    "fast_select": false
   }
 }
