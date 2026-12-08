@@ -6,10 +6,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import os
 import threading
 import time
 from typing import Iterator
 
+from core.config import SETTINGS
 from core.logger import get_logger
 
 log = get_logger("perf")
@@ -131,3 +133,33 @@ def perf_span(name: str, collector: PerfCollector | None = None) -> Iterator[Non
     finally:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         target.record(name, elapsed_ms)
+
+
+def build_ort_session_options(ort_module, intra_op_threads: int | None = None):
+    """
+    Construye `ort.SessionOptions` afinado para CPU Intel híbrida (e.g. i5-1235U):
+    ejecución secuencial (`ORT_SEQUENTIAL`, `inter_op=1`) y `intra_op` acotado a P-cores.
+    """
+    opts = ort_module.SessionOptions()
+    perf_cfg = SETTINGS.get("perf", {}) if isinstance(SETTINGS, dict) else {}
+    cfg_threads = perf_cfg.get("ort_intra_op_threads") if isinstance(perf_cfg, dict) else None
+    if intra_op_threads is not None:
+        threads = max(1, int(intra_op_threads))
+    elif isinstance(cfg_threads, int) and not isinstance(cfg_threads, bool) and cfg_threads > 0:
+        threads = int(cfg_threads)
+    else:
+        cpu_n = os.cpu_count() or 4
+        threads = min(4, max(2, cpu_n // 2))
+
+    opts.intra_op_num_threads = threads
+    opts.inter_op_num_threads = 1
+    if hasattr(ort_module, "ExecutionMode") and hasattr(ort_module.ExecutionMode, "ORT_SEQUENTIAL"):
+        opts.execution_mode = ort_module.ExecutionMode.ORT_SEQUENTIAL
+    if hasattr(ort_module, "GraphOptimizationLevel") and hasattr(ort_module.GraphOptimizationLevel, "ORT_ENABLE_ALL"):
+        opts.graph_optimization_level = ort_module.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if hasattr(opts, "add_session_config_entry"):
+        try:
+            opts.add_session_config_entry("session.intra_op.allow_spinning", "1")
+        except Exception:
+            pass
+    return opts

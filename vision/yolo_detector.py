@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from core.logger import get_logger
-from core.perf import perf_span
+from core.perf import build_ort_session_options, perf_span
 from core.config import SETTINGS, PROJECT_ROOT
 
 log = get_logger("yolo_detector")
@@ -108,9 +108,7 @@ class YoloDetector:
         try:
             if resolved_path.lower().endswith(".onnx"):
                 import onnxruntime as ort
-                opts = ort.SessionOptions()
-                opts.intra_op_num_threads = min(4, os.cpu_count() or 2)
-                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                opts = build_ort_session_options(ort)
                 self.session = ort.InferenceSession(
                     resolved_path,
                     sess_options=opts,

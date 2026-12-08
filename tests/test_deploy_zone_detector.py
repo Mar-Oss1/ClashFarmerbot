@@ -170,6 +170,35 @@ class TestDeployZoneDetector(unittest.TestCase):
         res = det.is_point_deployable(500, 500, mask=None, safety_margin_px=10)
         self.assertIsInstance(res, bool)
 
+    def test_11_f2_get_boundary_polygons_reuses_last_mask_when_matches_frame(self):
+        """F2: con perf.dz_reuse_mask=True, get_boundary_polygons reutiliza last_mask si matches_frame es True."""
+        from unittest.mock import MagicMock, patch
+
+        det = DeployZoneDetector.__new__(DeployZoneDetector)
+        det._ready = True
+        det._boundary_pts_cache = {}
+        det._last_dist_map = None
+
+        screen_a = np.full((1080, 2400, 3), 40, dtype=np.uint8)
+        screen_b = np.full((1080, 2400, 3), 180, dtype=np.uint8)
+        mask = np.zeros((1080, 2400), dtype=np.uint8)
+        mask[300:750, 800:1600] = 1
+        det.last_mask = mask
+        det._last_frame_fingerprint = det._compute_frame_fingerprint(screen_a)
+
+        with patch("vision.deploy_zone_detector.SETTINGS", {"perf": {"dz_reuse_mask": True}}), \
+             patch.object(det, "predict_mask", return_value=mask) as spy_predict:
+            pts_bld, pts_grass = det.get_boundary_polygons(screen_a, margin_px=25)
+            self.assertIsNotNone(pts_bld)
+            self.assertIsNotNone(pts_grass)
+            spy_predict.assert_not_called()
+
+            # Cambio de frame -> debe invalidar y llamar predict_mask
+            pts_bld2, pts_grass2 = det.get_boundary_polygons(screen_b, margin_px=25)
+            self.assertIsNotNone(pts_bld2)
+            self.assertIsNotNone(pts_grass2)
+            spy_predict.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

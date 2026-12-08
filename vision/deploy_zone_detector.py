@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from core.logger import get_logger
-from core.perf import perf_span
+from core.perf import build_ort_session_options, perf_span
 from core.config import PROJECT_ROOT, SETTINGS
 
 log = get_logger("deploy_zone_detector")
@@ -70,10 +70,8 @@ class DeployZoneDetector:
 
         try:
             import onnxruntime as ort
-            # Inferencia óptima en CPU
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = min(4, os.cpu_count() or 2)
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            # Inferencia óptima en CPU híbrida con ejecución secuencial
+            opts = build_ort_session_options(ort)
             self.session = ort.InferenceSession(
                 resolved_path,
                 sess_options=opts,
@@ -315,7 +313,11 @@ class DeployZoneDetector:
         - pts_grass: Perímetro exterior seguro de despliegue legal (línea verde),
                      expandido con el margen de seguridad especificado.
         """
-        mask = self.predict_mask(screenshot)
+        reuse_enabled = bool((SETTINGS.get("perf", {}) if isinstance(SETTINGS, dict) else {}).get("dz_reuse_mask", False))
+        if reuse_enabled and self.has_valid_mask(screenshot):
+            mask = self.last_mask
+        else:
+            mask = self.predict_mask(screenshot)
         if mask is None:
             return None, None
 

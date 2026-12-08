@@ -2129,16 +2129,44 @@ class DeploymentStrategy:
                 if float(np.std(tpl)) < 2.0 or float(np.std(search_roi)) < 2.0:
                     shift_res = None
                 else:
-                    res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
-                    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                    use_pyramid = bool(SETTINGS.get("perf", {}).get("shift_pyramid", False))
+                    if use_pyramid and tpl.shape[0] >= 16 and tpl.shape[1] >= 16:
+                        search_half = cv2.resize(search_roi, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+                        tpl_half = cv2.resize(tpl, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+                        if (
+                            search_half.shape[0] >= tpl_half.shape[0]
+                            and search_half.shape[1] >= tpl_half.shape[1]
+                            and tpl_half.shape[0] >= 8
+                            and tpl_half.shape[1] >= 8
+                        ):
+                            res_half = cv2.matchTemplate(search_half, tpl_half, cv2.TM_CCOEFF_NORMED)
+                            _, _, _, max_loc_half = cv2.minMaxLoc(res_half)
+                            cx0 = int(max_loc_half[0]) * 2
+                            cy0 = int(max_loc_half[1]) * 2
+                            rx1 = max(0, cx0 - 2)
+                            ry1 = max(0, cy0 - 2)
+                            rx2 = min(search_roi.shape[1], cx0 + tpl.shape[1] + 2)
+                            ry2 = min(search_roi.shape[0], cy0 + tpl.shape[0] + 2)
+                            refine_roi = search_roi[ry1:ry2, rx1:rx2]
+                            res = cv2.matchTemplate(refine_roi, tpl, cv2.TM_CCOEFF_NORMED)
+                            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                            matched_x = int(rx1 + max_loc[0])
+                            matched_y = int(ry1 + max_loc[1] + sy1)
+                        else:
+                            res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
+                            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                            matched_x = int(max_loc[0])
+                            matched_y = int(max_loc[1] + sy1)
+                    else:
+                        res = cv2.matchTemplate(search_roi, tpl, cv2.TM_CCOEFF_NORMED)
+                        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                        matched_x = int(max_loc[0])
+                        matched_y = int(max_loc[1] + sy1)
 
                     if max_val < 0.65:
                         log.warning("⚠️ Costura descartada por baja correlación (score=%.2f < 0.65)", max_val)
                         shift_res = None
                     else:
-                        matched_x = int(max_loc[0])
-                        matched_y = int(max_loc[1] + sy1)
-
                         dx = matched_x - tx1
                         dy = matched_y - ty1
                         shift_res = (dx, dy)

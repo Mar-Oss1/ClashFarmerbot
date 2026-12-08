@@ -324,6 +324,38 @@ class TestVisionPerformance(unittest.TestCase):
         self.assertEqual(summary["cv.camera_shift"]["count"], 1)
         self.assertTrue(any("⏱️ perf |" in msg and "detector.yolo=" in msg for msg in cm.output))
 
+    def test_10_f2_pyramidal_shift_accuracy_and_ort_session_options(self):
+        """F2: matchTemplate piramidal coincide dentro de ±1 px y build_ort_session_options usa ORT_SEQUENTIAL."""
+        from unittest.mock import patch
+        import onnxruntime as ort
+        from attack.deployment_strategy import DeploymentStrategy, clear_cv_caches
+        from core.perf import build_ort_session_options
+
+        rng = np.random.default_rng(77)
+        base = rng.integers(20, 230, size=(720, 1280, 3), dtype=np.uint8)
+        dx_true, dy_true = 37, -23
+        pan = np.zeros_like(base)
+        pan[23:, :1280 - 37] = base[:720 - 23, 37:]
+
+        clear_cv_caches()
+        with patch("attack.deployment_strategy.SETTINGS", {"perf": {"cache_cv_ops": False, "shift_pyramid": False}}):
+            s_full = DeploymentStrategy._compute_exact_camera_shift(base, pan)
+
+        clear_cv_caches()
+        with patch("attack.deployment_strategy.SETTINGS", {"perf": {"cache_cv_ops": False, "shift_pyramid": True}}):
+            s_pyr = DeploymentStrategy._compute_exact_camera_shift(base, pan)
+
+        self.assertEqual(s_full, (dx_true, dy_true))
+        self.assertIsNotNone(s_pyr)
+        self.assertLessEqual(abs(s_pyr[0] - s_full[0]), 1)
+        self.assertLessEqual(abs(s_pyr[1] - s_full[1]), 1)
+
+        opts = build_ort_session_options(ort)
+        self.assertEqual(opts.execution_mode, ort.ExecutionMode.ORT_SEQUENTIAL)
+        self.assertEqual(opts.inter_op_num_threads, 1)
+        self.assertGreaterEqual(opts.intra_op_num_threads, 1)
+        self.assertLessEqual(opts.intra_op_num_threads, 4)
+
 
 if __name__ == "__main__":
     unittest.main()
