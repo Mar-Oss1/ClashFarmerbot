@@ -20,6 +20,7 @@ from vision.army_checker import ArmyChecker, BattleBarSlots
 from vision.storage_detector import StorageDetector
 from vision.yolo_detector import Detection, get_detector
 from attack import geometry as _geometry
+from attack.flank_navigator import FlankNavigator
 from attack.geometry import (
     CANONICAL_CENTER,
     CANONICAL_RX_BUILDABLE,
@@ -203,6 +204,7 @@ class DeploymentStrategy:
         self.device = device
         self.vision = vision
         self.army = army_checker
+        self.flank_navigator = FlankNavigator(device)
         self.storage_detector = StorageDetector(device, vision)
         self._cached_goblin_slot_pos: tuple[int, int] | None = None
         self._cached_swb_slot_pos: tuple[int, int] | None = None
@@ -584,17 +586,16 @@ class DeploymentStrategy:
         else:
             self.device.tap(x, y)
 
+    def _get_flank_navigator(self) -> FlankNavigator:
+        nav = getattr(self, "flank_navigator", None)
+        if nav is None:
+            nav = FlankNavigator(self.device)
+            self.flank_navigator = nav
+        return nav
+
     def _swipe_abs(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 450) -> None:
-        """Desliza entre coordenadas absolutas vía device.swipe_abs cuando perf.fast_select está activo."""
-        if (
-            bool(SETTINGS.get("perf", {}).get("fast_select", False))
-            and hasattr(self.device, "swipe_abs")
-            and not getattr(self.device, "is_mock", False)
-            and type(self.device).__name__ != "MagicMock"
-        ):
-            self.device.swipe_abs(x1, y1, x2, y2, duration_ms=duration_ms)
-        elif hasattr(self.device, "d") and hasattr(self.device.d, "shell"):
-            self.device.d.shell(f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}")
+        """Desliza entre coordenadas absolutas vía FlankNavigator manteniendo compatibilidad con mocks."""
+        self._get_flank_navigator().swipe_abs(x1, y1, x2, y2, duration_ms=duration_ms, settings_cfg=SETTINGS)
 
     def _ensure_goblins_selected(self, force_rescan: bool = False) -> bool:
         if not force_rescan and self._goblins_currently_active:
@@ -719,36 +720,8 @@ class DeploymentStrategy:
                 self.device.d.click(x, y)
 
     def _pan_flank(self, flank: str, reverse: bool = False, duration_ms: int = 480) -> None:
-        """
-        Ejecuta desplazamiento de cámara hacia el flanco especificado.
-        Invoca device.pan_flank si está disponible y ejecuta el comando shell correspondiente
-        para compatibilidad con tests y mocks de ADB.
-        """
-        if hasattr(self.device, "pan_flank") and not getattr(self.device, "is_mock", False) and type(self.device).__name__ != "MagicMock":
-            self.device.pan_flank(flank, reverse=reverse, duration_ms=duration_ms)
-        else:
-            if hasattr(self.device, "pan_flank"):
-                try:
-                    self.device.pan_flank(flank, reverse=reverse, duration_ms=duration_ms)
-                except Exception:
-                    pass
-            flank_coords = {
-                "north": ((1200, 240), (1200, 820)),
-                "south": ((1200, 780), (1200, 240)),
-                "east": ((1550, 540), (850, 540)),
-                "west": ((850, 540), (1550, 540)),
-            }
-            flank_key = flank.lower()
-            if flank_key in flank_coords:
-                p1, p2 = flank_coords[flank_key]
-                if reverse:
-                    p1, p2 = p2, p1
-                cmd = f"input swipe {p1[0]} {p1[1]} {p2[0]} {p2[1]} {duration_ms}"
-                if hasattr(self.device, "d") and hasattr(self.device.d, "shell"):
-                    try:
-                        self.device.d.shell(cmd)
-                    except Exception:
-                        pass
+        """Ejecuta desplazamiento de cámara hacia el flanco especificado vía FlankNavigator."""
+        self._get_flank_navigator().pan_flank(flank, reverse=reverse, duration_ms=duration_ms)
 
     def _deploy_heroes_spearhead(self, drop_x: int, drop_y: int, safe_y_min: int, safe_y_max: int) -> int:
         """
@@ -1539,19 +1512,7 @@ class DeploymentStrategy:
         return (tx, ty), mask
 
     def _wait_after_pan(self, fallback_sec: float = 0.35):
-        with perf_span("zone.pan_wait"):
-            cam_cfg = SETTINGS.get("camera", {}) if isinstance(SETTINGS, dict) else {}
-            use_settle_check = bool(cam_cfg.get("use_frame_settle_check", False))
-            if use_settle_check and not getattr(self.device, "is_mock", False) and hasattr(self.device, "wait_camera_settled"):
-                settled = self.device.wait_camera_settled(timeout=1.2, max_shift=0.8, max_diff=25.0, need=2)
-                if not settled:
-                    HumanBehavior.sleep_jittered(0.35, spread=0.15)
-            elif not getattr(self.device, "is_mock", False):
-                lo = float(cam_cfg.get("pan_settle_min_sec", 0.28))
-                hi = float(cam_cfg.get("pan_settle_max_sec", 0.42))
-                HumanBehavior.sleep_range(lo, max(lo, hi))
-            else:
-                HumanBehavior.sleep_jittered(fallback_sec, spread=0.15)
+        self._get_flank_navigator().wait_after_pan(fallback_sec=fallback_sec, settings_cfg=SETTINGS)
 
     def _survey_and_analyze_village(self) -> tuple[any, list[Detection], any]:
         """
@@ -1622,32 +1583,10 @@ class DeploymentStrategy:
 
         deploy_mode = SETTINGS.get("attack", {}).get("deployment_mode", "targeted_corridors")
         if deploy_mode != "structure_quota_deployment" and SETTINGS.get("attack", {}).get("enable_camera_pan", True):
-            # 1. Paneo Sur
-            log.info("🔍 Recorrido de cámara: Inspeccionando Flanco Sur / Suroeste...")
-            self._swipe_abs(1200, 760, 1200, 260, duration_ms=450)
-            time.sleep(0.65)
-            try:
-                frame_south = self.device.screenshot()
-            except Exception as e_s:
-                log.debug("Captura omitida en barrido Sur: %s", e_s)
-
-            # 2. Paneo Norte
-            log.info("🔍 Recorrido de cámara: Inspeccionando Flanco Norte / Noroeste...")
-            self._swipe_abs(1200, 240, 1200, 820, duration_ms=500)
-            time.sleep(0.65)
-            try:
-                frame_north = self.device.screenshot()
-            except Exception as e_n:
-                log.debug("Captura omitida en barrido Norte: %s", e_n)
-
-            # 3. Regresar al Centro mediante desplazamiento recíproco y estabilizar
-            log.info("🔍 Recorrido de cámara: Regresando y estabilizando vista global en el Centro...")
-            self._swipe_abs(1200, 820, 1200, 240, duration_ms=500)
-            time.sleep(0.50)
-            self._swipe_abs(1200, 260, 1200, 760, duration_ms=450)
-            time.sleep(0.50)
-            self.device.zoom_out()
-            time.sleep(0.60)
+            frame_south, frame_north = self._get_flank_navigator().capture_survey_pans(
+                swipe_fn=self._swipe_abs,
+                settings_cfg=SETTINGS,
+            )
 
             pan_records = [
                 ("Sur", frame_south, "south"),
