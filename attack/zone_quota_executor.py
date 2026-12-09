@@ -345,6 +345,27 @@ class ZoneQuotaExecutor:
 
         try:
             dbg_zone = screen.copy()
+            if zone_key == "CENTRO":
+                zx1, zy1, zx2, zy2 = (
+                    int(safe_bounds_eval[0]),
+                    int(safe_bounds_eval[1]),
+                    int(safe_bounds_eval[2]),
+                    int(safe_bounds_eval[3]),
+                )
+                cv2.rectangle(dbg_zone, (zx1, zy1), (zx2, zy2), (255, 255, 0), 2)
+                margin_lbl = (
+                    f"CENTRO ({zx1},{zy1})-({zx2},{zy2}) | "
+                    f"margin L:{zx1} R:{max(0, w - 1 - zx2)} T:{zy1} B:{max(0, h - 1 - zy2)}"
+                )
+                cv2.putText(
+                    dbg_zone,
+                    margin_lbl,
+                    (zx1 + 8, max(24, zy1 + 22)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.50,
+                    (255, 255, 0),
+                    1,
+                )
             if red_contour is not None and len(red_contour) >= 3:
                 cv2.polylines(dbg_zone, [red_contour.reshape(-1, 1, 2).astype(np.int32)], True, (0, 0, 255), 2)
             if green_contour is not None and len(green_contour) >= 3:
