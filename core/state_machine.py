@@ -10,8 +10,10 @@ from core.process_manager import ProcessManager
 from vision.resource_reader import ResourceReader
 from vision.damage_reader import DamageReader
 from vision.army_checker import ArmyChecker
+from attack.base import AttackContext, AttackResult
 from attack.deployment_strategy import DeploymentStrategy
 from attack.edrag_strategy import EDragStrategy
+from attack.registry import StrategyRegistry, build_default_registry
 from humanizer.behavior import HumanBehavior
 from core.logger import get_logger
 from core.wall_upgrader import WallUpgrader
@@ -54,6 +56,14 @@ class ClashStateMachine:
         self.army = ArmyChecker(vision)
         self.deployer = DeploymentStrategy(device, vision, self.army)
         self.edrag_deployer = EDragStrategy(device, vision, army_checker=self.army)
+        self.strategy_registry: StrategyRegistry = build_default_registry(
+            device,
+            vision,
+            self.army,
+            sneaky_strategy=self.deployer,
+            edrag_strategy=self.edrag_deployer,
+        )
+        self._last_attack_result: AttackResult | None = None
         self.active_army_type = "sneaky_farming"
         self.wall_upgrader = WallUpgrader(device, vision)
         self.ui_cache = UICache()
@@ -821,44 +831,33 @@ class ClashStateMachine:
                 self.state = BotState.SEARCHING_MATCH
 
         elif self.state == BotState.ATTACKING:
-            active_deployer = (
-                self.edrag_deployer if self.active_army_type == "edrag_rush" else self.deployer
+            strategy = self.strategy_registry.get(self.active_army_type)
+            ctx = AttackContext(
+                device=self.device,
+                vision=self.vision,
+                army=self.army,
+                settings=SETTINGS,
+                offered_loot=self._attack_offered_loot,
+                yolo_circuit_open=bool(self._yolo_fallback_active),
+                attack_num=self.ledger.attacks_completed + 1,
             )
-            if self._yolo_fallback_active:
-                active_deployer._yolo_circuit_open = True
-            if self.active_army_type == "edrag_rush":
-                success = self.edrag_deployer.execute_attack()
-            else:
-                self.deployer._exterior_only_exit = False
-                self.deployer._dloot_early_exit = False
-                self.deployer._early_exit_reason = ""
-                self.deployer._offered_loot = self._attack_offered_loot
-                success = self.deployer.execute_attack()
-                if getattr(self.deployer, "_exterior_only_exit", False):
-                    self._attack_end_reason = (
-                        getattr(self.deployer, "_early_exit_reason", "exterior_clear_only")
-                        or "exterior_clear_only"
-                    )
-                elif getattr(self.deployer, "_dloot_early_exit", False):
-                    self._attack_end_reason = (
-                        getattr(self.deployer, "_early_exit_reason", "low_loot_rate_exit")
-                        or "low_loot_rate_exit"
-                    )
+            result = strategy.execute(ctx)
+            self._last_attack_result = result
+            if result.end_reason and result.end_reason != "completed":
+                self._attack_end_reason = result.end_reason
 
             # Monitoreo de salud de detectores (yolo / wall_seg) para Circuit Breaker
-            yolo_ok = getattr(active_deployer, "_last_yolo_ok", None)
-            if isinstance(yolo_ok, bool):
-                fail_scr = None if yolo_ok else self.device.screenshot()
-                self.report_detector_status("yolo", ok=yolo_ok, screen=fail_scr, reason="YOLO detector failed")
+            if isinstance(result.yolo_ok, bool):
+                fail_scr = None if result.yolo_ok else self.device.screenshot()
+                self.report_detector_status("yolo", ok=result.yolo_ok, screen=fail_scr, reason="YOLO detector failed")
 
-            wall_seg_ok = getattr(active_deployer, "_last_wall_seg_ok", None)
-            if isinstance(wall_seg_ok, bool):
-                fail_scr = None if wall_seg_ok else self.device.screenshot()
-                self.report_detector_status("wall_seg", ok=wall_seg_ok, screen=fail_scr, reason="WallSeg detector failed")
+            if isinstance(result.wall_seg_ok, bool):
+                fail_scr = None if result.wall_seg_ok else self.device.screenshot()
+                self.report_detector_status("wall_seg", ok=result.wall_seg_ok, screen=fail_scr, reason="WallSeg detector failed")
 
-            if success:
-                if self.active_army_type != "edrag_rush" and getattr(self.deployer, "_dloot_early_exit", False):
-                    self.finish_battle_sequence(allow_surrender=True)
+            if result.success:
+                if result.early_exit:
+                    self.finish_battle_sequence(allow_surrender=result.allow_surrender)
                     self.state = BotState.COLLECTING_LOOT
                 else:
                     self.state = BotState.WAITING_BATTLE_END

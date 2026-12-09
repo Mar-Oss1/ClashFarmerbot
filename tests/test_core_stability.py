@@ -599,6 +599,54 @@ class TestStateMachineCoreStability(unittest.TestCase):
         self.assertEqual(res, {"gold": 900_000, "elixir": 900_000, "dark_elixir": 8_000})
         shot_fn.assert_called_once()
 
+    def test_f5_strategy_registry_dispatch_and_attack_result(self):
+        """F5: StrategyRegistry resuelve por army_type y ATTACKING consume AttackResult sin acoplar lógica interna."""
+        from attack.base import AttackContext, AttackResult, AttackStrategy
+
+        reg = self.sm.strategy_registry
+        self.assertIn("sneaky_farming", reg.list_army_types())
+        self.assertIn("edrag_rush", reg.list_army_types())
+        self.assertEqual(reg.get("edrag_rush").name, "edrag_rush")
+        self.assertEqual(reg.get("unknown_army").name, "sneaky_farming")
+
+        class DummyStrategy:
+            name = "custom_army"
+            army_types = ("custom_army",)
+
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, ctx: AttackContext) -> AttackResult:
+                self.calls.append(ctx)
+                return AttackResult(
+                    success=True,
+                    end_reason="custom_early",
+                    early_exit=True,
+                    allow_surrender=True,
+                    yolo_ok=True,
+                    wall_seg_ok=True,
+                )
+
+            def get_usage_summary(self):
+                return {}
+
+        dummy = DummyStrategy()
+        self.assertIsInstance(dummy, AttackStrategy)
+        reg.register(dummy)
+
+        self.sm.active_army_type = "custom_army"
+        self.sm.state = BotState.ATTACKING
+        self.sm._attack_offered_loot = {"gold": 500_000, "elixir": 500_000, "dark_elixir": 5_000}
+        self.sm.finish_battle_sequence = MagicMock()
+
+        self.sm._tick()
+
+        self.assertEqual(len(dummy.calls), 1)
+        self.assertEqual(dummy.calls[0].offered_loot["gold"], 500_000)
+        self.assertEqual(self.sm._attack_end_reason, "custom_early")
+        self.sm.finish_battle_sequence.assert_called_once_with(allow_surrender=True)
+        self.assertEqual(self.sm.state, BotState.COLLECTING_LOOT)
+
 
 if __name__ == "__main__":
     unittest.main()
