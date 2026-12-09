@@ -21,6 +21,7 @@ from vision.storage_detector import StorageDetector
 from vision.yolo_detector import Detection, get_detector
 from attack import geometry as _geometry
 from attack.flank_navigator import FlankNavigator
+from attack.perception_service import PerceptionService
 from attack.geometry import (
     CANONICAL_CENTER,
     CANONICAL_RX_BUILDABLE,
@@ -225,6 +226,10 @@ class DeploymentStrategy:
         self._active_zone_screen: np.ndarray | None = None
         self._frozen_deploy_masks: dict[str, dict] = {}
         self._combat_zones: set[str] = set()
+        self.perception_service = PerceptionService(
+            frozen_deploy_masks=self._frozen_deploy_masks,
+            combat_zones=self._combat_zones,
+        )
         self._battle_slots: BattleBarSlots | None = None
         self._troop_inventory: dict[str, int] = {}
         self._battle_start_ts: float | None = None
@@ -350,6 +355,20 @@ class DeploymentStrategy:
             for jx, jy, rad in projected_jumps
         )
 
+    def _get_perception_service(self) -> PerceptionService:
+        svc = getattr(self, "perception_service", None)
+        if svc is None:
+            if not hasattr(self, "_frozen_deploy_masks") or self._frozen_deploy_masks is None:
+                self._frozen_deploy_masks = {}
+            if not hasattr(self, "_combat_zones") or self._combat_zones is None:
+                self._combat_zones = set()
+            svc = PerceptionService(
+                frozen_deploy_masks=self._frozen_deploy_masks,
+                combat_zones=self._combat_zones,
+            )
+            self.perception_service = svc
+        return svc
+
     def _classify_zone_accessibility(
         self,
         screen: np.ndarray | None,
@@ -364,60 +383,21 @@ class DeploymentStrategy:
         Ejecuta `classify_targets()` de vision/accessibility.py sobre las detecciones de la vista.
         Retorna `(TargetClassificationResult | None, {id(detection): ClassifiedTarget})`.
         """
-        if not detections or not isinstance(clean_mask, np.ndarray) or clean_mask.ndim != 2:
-            return None, {}
-        try:
-            from vision.accessibility import classify_targets, no_deploy_to_deploy_mask
-
-            deploy_mask = no_deploy_to_deploy_mask(clean_mask)
-            if not np.any(deploy_mask == 0):
-                return None, {}
-
-            wall_mask = precomputed_wall_mask
-            if wall_mask is None:
-                if skip_wall_seg:
-                    return None, {}
-                if not isinstance(screen, np.ndarray) or screen.size == 0:
-                    return None, {}
-                from vision.wall_seg_detector import get_wall_seg_detector
-
-                seg_det = get_wall_seg_detector()
-                if seg_det is None:
-                    return None, {}
-                wall_mask = seg_det.predict_mask(
-                    screen, detections=detections, deploy_zone_mask=clean_mask
-                )
-            self._last_zone_wall_mask = wall_mask
-
-            if not isinstance(wall_mask, np.ndarray) or wall_mask.shape[:2] != deploy_mask.shape[:2]:
-                return None, {}
-
-            if projected_active_jumps:
-                wall_mask = wall_mask.copy()
-                for jx, jy, rad in projected_active_jumps:
-                    clear_r = max(1, int(round(0.85 * float(rad))))
-                    cv2.circle(wall_mask, (int(jx), int(jy)), clear_r, 0, -1)
-
-            res = classify_targets(detections, deploy_mask=deploy_mask, wall_mask=wall_mask)
-            if res.wall_mask_empty:
-                return None, {}
-
-            acc_map = {id(t.detection): t for t in res.targets}
-            if not hasattr(self, "_tier_counts_summary") or self._tier_counts_summary is None:
-                self._tier_counts_summary = {0: 0, 1: 0, 2: 0}
-            for t_k in (0, 1, 2):
-                self._tier_counts_summary[t_k] = self._tier_counts_summary.get(t_k, 0) + res.tier_counts.get(t_k, 0)
-            log.info(
-                "🗺️ [%s] Accesibilidad raycast: T0=%d | T1=%d | T2=%d",
-                zone_name,
-                res.tier_counts.get(0, 0),
-                res.tier_counts.get(1, 0),
-                res.tier_counts.get(2, 0),
-            )
-            return res, acc_map
-        except Exception as exc:
-            log.debug("Accesibilidad raycast omitida en [%s]: %s", zone_name, exc)
-            return None, {}
+        if not hasattr(self, "_tier_counts_summary") or self._tier_counts_summary is None:
+            self._tier_counts_summary = {0: 0, 1: 0, 2: 0}
+        svc = self._get_perception_service()
+        res, acc_map = svc.classify_zone_accessibility(
+            screen=screen,
+            detections=detections,
+            clean_mask=clean_mask,
+            zone_name=zone_name,
+            precomputed_wall_mask=precomputed_wall_mask,
+            skip_wall_seg=skip_wall_seg,
+            projected_active_jumps=projected_active_jumps,
+            tier_counts_summary=self._tier_counts_summary,
+        )
+        self._last_zone_wall_mask = svc.last_zone_wall_mask
+        return res, acc_map
 
     def _get_remaining_battle_sec(self) -> float | None:
         """Retorna el tiempo estimado restante de batalla (seg) si el cronómetro de ataque está activo."""
@@ -1146,83 +1126,27 @@ class DeploymentStrategy:
         mode: str | None = None
     ) -> np.ndarray | None:
         """
-        Sondeo activo de la retícula roja de exclusión:
-        1. Selecciona duendes en la barra.
-        2. Toca en el centro (1200, 540) para forzar el destello de la zona prohibida (si no se provee screen_flash).
-        3. Captura inmediatamente el frame con el destello.
-        4. Invoca detect_village_boundary con Multi-Source Occupancy Map y sin convexHull.
-        5. Guarda logs/yolo/red_boundary_detected.png con la visualización exacta.
-        6. Retorna green_contour (la frontera legal verde para despliegue).
+        Sondeo activo de la retícula roja de exclusión vía PerceptionService.
+        Retorna green_contour (la frontera legal verde para despliegue).
         """
-        import os, cv2, numpy as np
-        try:
-            active_mode = mode or SETTINGS.get("attack", {}).get("boundary_detection_mode", "canonical_diamond")
-            if screen_flash is None:
-                if active_mode not in ("canonical_diamond", "deploy_zone_finder", "ai", "ai_deploy_zone"):
-                    self._ensure_goblins_selected()
-                    self._raw_click(1200, 540)
-                    time.sleep(0.08)
-                screen_flash = self.device.screenshot()
-
-            if screen_flash is None:
-                return None
-
-            if detections is None:
-                detector = get_detector()
-                if detector and detector.is_ready():
-                    detections = detector.detect(screen_flash)
-                else:
-                    detections = []
-
-            red_contour, green_contour = detect_village_boundary(screen_flash, detections=detections, mode=active_mode)
-            self._cached_red_contour = red_contour
-            self._cached_green_contour = green_contour
-
-            if green_contour is not None and len(green_contour) >= 3:
-                # Guardar debug visual enriquecido
-                dbg = screen_flash.copy()
-                h, w = dbg.shape[:2]
-
-                # 1. Dibujar contornos auténticos de exclusión roja y legal verde primero
-                if red_contour is not None:
-                    cv2.drawContours(dbg, [red_contour], -1, (0, 0, 255), 2)
-                cv2.drawContours(dbg, [green_contour], -1, (0, 255, 0), 3)
-
-                # 2. Dibujar sobre los límites las bboxes de edificios detectados
-                if detections:
-                    for d in detections:
-                        x1, y1, x2, y2 = d.bbox_xyxy
-                        cv2.rectangle(dbg, (x1, y1), (x2, y2), (255, 200, 0), 2)
-                        cv2.putText(
-                            dbg, d.cls_name, (x1, max(y1 - 6, 15)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 200, 0), 1
-                        )
-
-                # Centro de masa de la aldea
-                M = cv2.moments(green_contour)
-                if M["m00"] > 0:
-                    cx, cy = int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
-                    cv2.drawMarker(dbg, (cx, cy), (0, 255, 255), cv2.MARKER_CROSS, 25, 2)
-
-                # Banner informativo superior
-                cv2.rectangle(dbg, (0, 0), (w, 40), (20, 20, 20), -1)
-                banner_text = (
-                    f"Boundary Mode: {active_mode} | Red Pts: {len(red_contour) if red_contour is not None else 0} "
-                    f"| Green Pts: {len(green_contour)} | Buildings: {len(detections or [])} (0 Cuts)"
-                )
-                cv2.putText(dbg, banner_text, (20, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
-
-                out_path = build_dated_capture_path("red_boundary_detected.png")
-                self.last_red_boundary_debug_path = out_path
-                if SETTINGS.get("debug", {}).get("save_debug_images", True):
-                    save_debug_image_async(out_path, dbg)
-                    log.info(
-                        "🎯 Línea roja detectada con éxito (modo=%s). Guardada frontera legal verde en: %s",
-                        active_mode, out_path
-                    )
-                return green_contour
-        except Exception as e:
-            log.warning("Sondeo de zona roja omitido o fallido: %s", e)
+        det_arg = get_detector() if detections is None else None
+        red_contour, green_contour, out_path = self._get_perception_service().detect_red_exclusion_boundary(
+            detections=detections,
+            screen_flash=screen_flash,
+            mode=mode,
+            device=self.device,
+            select_goblins_fn=self._ensure_goblins_selected,
+            raw_click_fn=self._raw_click,
+            detector=det_arg,
+            detect_boundary_fn=detect_village_boundary,
+            settings_cfg=SETTINGS,
+        )
+        self._cached_red_contour = red_contour
+        self._cached_green_contour = green_contour
+        if out_path is not None:
+            self.last_red_boundary_debug_path = out_path
+        if green_contour is not None and len(green_contour) >= 3:
+            return green_contour
         return None
 
     @staticmethod
@@ -1251,29 +1175,11 @@ class DeploymentStrategy:
 
     @staticmethod
     def _get_ready_deploy_zone_detector(dz=None):
-        if dz is not None:
-            return dz if getattr(dz, "is_ready", lambda: False)() else None
-        try:
-            from vision.deploy_zone_detector import get_deploy_zone_detector
-            det = get_deploy_zone_detector()
-            if det and det.is_ready():
-                return det
-        except Exception:
-            pass
-        return None
+        return PerceptionService.get_ready_deploy_zone_detector(dz=dz)
 
     @staticmethod
     def _dz_has_valid_mask(dz, screen: np.ndarray | None) -> bool:
-        if dz is None:
-            return False
-        if hasattr(dz, "has_valid_mask"):
-            try:
-                return bool(dz.has_valid_mask(screen))
-            except Exception:
-                return False
-        return getattr(dz, "last_mask", None) is not None and (
-            screen is None or dz.matches_frame(screen)
-        )
+        return PerceptionService.dz_has_valid_mask(dz, screen)
 
     def _freeze_clean_deploy_mask(
         self,
@@ -1282,73 +1188,13 @@ class DeploymentStrategy:
         dz=None,
         force: bool = False,
     ) -> np.ndarray | None:
-        """
-        Captura y congela la máscara limpia de DeployZoneDetector para `zone_name`
-        ANTES de lanzar hechizos o tropas (evitando corrupción por brillos de Jump/Haste).
-        Si la vista es un flanco tras paneo y existe máscara limpia congelada de CENTRO,
-        combina la región solapada limpia trasladada por el shift real con el borde nuevo.
-        """
-        if not hasattr(self, "_frozen_deploy_masks"):
-            self._frozen_deploy_masks = {}
-        if not hasattr(self, "_combat_zones"):
-            self._combat_zones = set()
-
-        zone_key = (zone_name or "CENTRO").strip().upper()
-        existing = self._frozen_deploy_masks.get(zone_key)
-        if existing is not None and not force:
-            return existing.get("mask")
-        if zone_key in self._combat_zones and not force:
-            return existing.get("mask") if existing is not None else None
-
-        dz_obj = self._get_ready_deploy_zone_detector(dz)
-        mode = SETTINGS.get("attack", {}).get("boundary_detection_mode", "deploy_zone_finder")
-
-        pan_mask: np.ndarray | None = None
-        if dz_obj is not None and screen is not None:
-            has_valid = self._dz_has_valid_mask(dz_obj, screen)
-            if (
-                not has_valid
-                and mode in ("deploy_zone_finder", "ai", "ai_deploy_zone")
-                and (np.any(screen) or type(dz_obj).__name__ != "DeployZoneDetector")
-            ):
-                try:
-                    dz_obj.predict_mask(screen)
-                    has_valid = self._dz_has_valid_mask(dz_obj, screen)
-                except Exception:
-                    has_valid = False
-            if has_valid and isinstance(getattr(dz_obj, "last_mask", None), np.ndarray):
-                pan_mask = dz_obj.last_mask.copy()
-
-        # En flancos paneados, proteger el solape con CENTRO usando su máscara limpia congelada
-        center_entry = self._frozen_deploy_masks.get("CENTRO") if zone_key != "CENTRO" else None
-        final_mask = pan_mask
-        if (
-            center_entry is not None
-            and screen is not None
-            and center_entry.get("screen") is not None
-            and isinstance(center_entry.get("mask"), np.ndarray)
-        ):
-            shift = self._compute_exact_camera_shift(center_entry["screen"], screen)
-            if shift is not None:
-                dx, dy = shift
-                shifted_center = self._translate_mask_by_shift(
-                    center_entry["mask"], dx, dy, fill_value=255, exclude_hud=True
-                )
-                known_overlap = shifted_center != 255
-                if pan_mask is not None and pan_mask.shape == shifted_center.shape:
-                    final_mask = np.where(known_overlap, shifted_center, pan_mask).astype(np.uint8)
-                else:
-                    final_mask = shifted_center
-
-        if final_mask is None:
-            return None
-
-        self._frozen_deploy_masks[zone_key] = {
-            "mask": final_mask.copy(),
-            "screen": screen.copy() if isinstance(screen, np.ndarray) else None,
-            "detector": dz_obj,
-        }
-        return self._frozen_deploy_masks[zone_key]["mask"]
+        return self._get_perception_service().freeze_clean_deploy_mask(
+            screen=screen,
+            zone_name=zone_name,
+            dz=dz,
+            force=force,
+            settings_cfg=SETTINGS,
+        )
 
     def _resolve_deploy_mask_for_screen(
         self,
@@ -1356,86 +1202,12 @@ class DeploymentStrategy:
         zone_name: str = "CENTRO",
         dz=None,
     ) -> tuple[np.ndarray | None, object | None]:
-        """
-        Retorna `(mask_para_encuadre, detector)` priorizando la máscara limpia congelada.
-        Si el encuadre cambió tras un paneo o desplazamiento de cámara, traslada la máscara
-        congelada usando el desplazamiento real `_compute_exact_camera_shift`.
-        """
-        if not hasattr(self, "_frozen_deploy_masks"):
-            self._frozen_deploy_masks = {}
-        if not hasattr(self, "_combat_zones"):
-            self._combat_zones = set()
-
-        zone_key = (zone_name or "CENTRO").strip().upper()
-        dz_obj = self._get_ready_deploy_zone_detector(dz)
-        entry = self._frozen_deploy_masks.get(zone_key)
-
-        if entry is not None and isinstance(entry.get("mask"), np.ndarray):
-            ref_screen = entry.get("screen")
-            ref_mask = entry["mask"]
-            det_ref = dz_obj if dz_obj is not None else entry.get("detector")
-            if (
-                screen is None
-                or ref_screen is None
-                or screen is ref_screen
-                or (
-                    screen.shape == ref_screen.shape
-                    and (
-                        _frame_fingerprint(screen) == _frame_fingerprint(ref_screen)
-                        if _is_cache_cv_ops_enabled()
-                        else np.array_equal(screen, ref_screen)
-                    )
-                )
-            ):
-                return ref_mask, det_ref
-
-            shift = self._compute_exact_camera_shift(ref_screen, screen)
-            if shift is not None:
-                dx, dy = shift
-                shifted = self._translate_mask_by_shift(
-                    ref_mask, dx, dy, fill_value=255, exclude_hud=(dx != 0 or dy != 0)
-                )
-                if dz_obj is not None and self._dz_has_valid_mask(dz_obj, screen):
-                    live_m = dz_obj.last_mask
-                    if isinstance(live_m, np.ndarray) and live_m.shape == shifted.shape:
-                        shifted = np.where(shifted != 255, shifted, live_m).astype(np.uint8)
-                return shifted, det_ref
-
-            # En combate activo de esta zona sin matchTemplate válido, mantener máscara congelada
-            if zone_key in self._combat_zones:
-                return ref_mask, det_ref
-
-        # Intentar congelar si aún no hay combate en esta zona y la máscara actual es válida
-        if zone_key not in self._combat_zones and dz_obj is not None:
-            if self._dz_has_valid_mask(dz_obj, screen) and isinstance(getattr(dz_obj, "last_mask", None), np.ndarray):
-                frozen = self._freeze_clean_deploy_mask(screen, zone_name=zone_key, dz=dz_obj)
-                if frozen is not None:
-                    return frozen, dz_obj
-
-        # Si hay máscara congelada de CENTRO y el encuadre actual es un paneo, trasladar máscara de CENTRO
-        center_entry = self._frozen_deploy_masks.get("CENTRO")
-        if (
-            center_entry is not None
-            and screen is not None
-            and center_entry.get("screen") is not None
-            and isinstance(center_entry.get("mask"), np.ndarray)
-        ):
-            shift = self._compute_exact_camera_shift(center_entry["screen"], screen)
-            if shift is not None:
-                dx, dy = shift
-                shifted_c = self._translate_mask_by_shift(
-                    center_entry["mask"], dx, dy, fill_value=255, exclude_hud=(dx != 0 or dy != 0)
-                )
-                det_ref = dz_obj if dz_obj is not None else center_entry.get("detector")
-                return shifted_c, det_ref
-
-        # Último recurso: si dz tiene máscara válida directamente para `screen`
-        if dz_obj is not None and self._dz_has_valid_mask(dz_obj, screen):
-            lm = getattr(dz_obj, "last_mask", None)
-            if isinstance(lm, np.ndarray):
-                return lm, dz_obj
-
-        return None, None
+        return self._get_perception_service().resolve_deploy_mask_for_screen(
+            screen=screen,
+            zone_name=zone_name,
+            dz=dz,
+            settings_cfg=SETTINGS,
+        )
 
     def _translate_and_validate_drop_for_screen(
         self,
@@ -2384,37 +2156,33 @@ class DeploymentStrategy:
 
         h, w = screen.shape[:2]
 
-        detector = get_detector()
-        if not detector or not detector.is_ready():
-            log.warning("[%s] Detector YOLO no disponible.", zone_name)
+        perception_svc = self._get_perception_service()
+        det_ready, valid_dets, hud_mask = perception_svc.detect_valid_targets(
+            screen=screen,
+            zone_name=zone_name,
+            detector=get_detector(),
+            filter_resource_fn=self.filter_detections_by_target_resource,
+            exclude_centers=exclude_centers,
+            precomputed_detections=precomputed_detections,
+        )
+        if not det_ready:
             return 0, []
-
-        raw_dets = precomputed_detections if precomputed_detections is not None else detector.detect(screen)
-        raw_dets = self.filter_detections_by_target_resource(raw_dets)
-        hud_visible = get_battle_hud_mask(h, w, include_drop_safe_strip=False)
-        hud_mask = get_battle_hud_mask(h, w, include_drop_safe_strip=True)
-
-        # Filtrar detecciones válidas en el campo visible (excluir barra opaca >=888 sin ocultar objetivos 751..887)
-        excluded_pts = list(exclude_centers) if exclude_centers else []
-        valid_dets = []
-        for d in raw_dets:
-            cx, cy = d.center
-            if excluded_pts and any(math.hypot(cx - ex, cy - ey) < 25.0 for ex, ey in excluded_pts):
-                continue
-            if 0 <= cy < h and 0 <= cx < w and hud_visible[cy, cx] == 0:
-                valid_dets.append(d)
 
         if not valid_dets:
             log.info("[%s] No se detectaron objetivos con botín en esta vista.", zone_name)
             return 0, []
 
         # 3. Detectar contorno de exclusión y contorno verde legal para ESTA vista
-        mode = SETTINGS.get("attack", {}).get("boundary_detection_mode", "high_res_contour")
-        if precomputed_green is not None and precomputed_red is not None:
-            red_contour, green_contour = precomputed_red, precomputed_green
-        else:
-            with perf_span("zone.boundary"):
-                red_contour, green_contour = detect_village_boundary(screen, detections=valid_dets, mode=mode, zone_name=zone_name)
+        red_contour, green_contour = perception_svc.resolve_zone_boundary(
+            screen=screen,
+            valid_dets=valid_dets,
+            zone_name=zone_name,
+            precomputed_red=precomputed_red,
+            precomputed_green=precomputed_green,
+            detect_boundary_fn=detect_village_boundary,
+            settings_cfg=SETTINGS,
+        )
+        if precomputed_green is None or precomputed_red is None:
             self._cached_red_contour = red_contour
             self._cached_green_contour = green_contour
 
