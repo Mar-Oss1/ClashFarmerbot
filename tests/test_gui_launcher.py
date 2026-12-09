@@ -144,6 +144,64 @@ class TestGuiSettingsSync(unittest.TestCase):
         self.assertEqual(min_loot["dark_elixir"], 8500)
         self.assertEqual(min_loot["custom_tag"], "preserve_me")
 
+    def test_sync_settings_extended_controls_and_preserves_unrelated_keys(self):
+        """Verifica persistencia segura de perf.*, session_limits, debug.search_only y preservación de llaves."""
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["custom_keep"] = {"nested": 42}
+        data["perf"] = {
+            "parallel_perception": False,
+            "cache_cv_ops": True,
+            "fast_select": True,
+            "dz_reuse_mask": True,
+            "shift_pyramid": True,
+            "custom_perf_note": "keep_me",
+        }
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+        sync_settings(
+            config_path=self.config_path,
+            wall_upgrade_enabled=True,
+            target_resource="all",
+            include_town_hall=True,
+            min_gold=-100,
+            min_elixir=700000,
+            min_dark=7000,
+            attack_strategy="sneaky_farming",
+            conditions_required=9,
+            search_only=True,
+            max_attacks=15,
+            max_duration_min=45,
+            use_heroes=False,
+            use_super_wall_breakers=True,
+            use_spells=True,
+            enable_camera_pan=False,
+            perf_flags={
+                "cache_cv_ops": True,
+                "fast_select": False,
+                "dz_reuse_mask": True,
+                "shift_pyramid": False,
+                "parallel_perception": False,
+            },
+        )
+
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+
+        self.assertEqual(saved["custom_keep"], {"nested": 42})
+        self.assertEqual(saved["loot_criteria"]["min_gold"], 0)
+        self.assertEqual(saved["loot_criteria"]["conditions_required"], 3)
+        self.assertTrue(saved["debug"]["search_only"])
+        self.assertEqual(saved["session_limits"]["max_attacks"], 15)
+        self.assertEqual(saved["session_limits"]["max_duration_min"], 45)
+        self.assertFalse(saved["attack"]["use_heroes"])
+        self.assertFalse(saved["attack"]["enable_camera_pan"])
+        self.assertFalse(saved["perf"]["fast_select"])
+        self.assertFalse(saved["perf"]["shift_pyramid"])
+        self.assertTrue(saved["perf"]["cache_cv_ops"])
+        self.assertEqual(saved["perf"]["custom_perf_note"], "keep_me")
+
 
 class TestBotProcessController(unittest.TestCase):
     """Verifica el control de subprocesos, streaming de logs y terminación."""
@@ -321,6 +379,37 @@ class TestBotLauncherApp(unittest.TestCase):
             self.assertEqual(app.start_btn.cget("state"), "normal")
             self.assertEqual(app.stop_btn.cget("state"), "disabled")
             self.assertIn("DETENIDO", app.status_badge.cget("text"))
+        finally:
+            try:
+                app.update_idletasks()
+            except Exception:
+                pass
+            app.destroy()
+
+    def test_perf_toggles_save_and_perf_log_updates_summary_strip(self):
+        """Verifica toggles perf.* y actualización de resumen ⏱️ perf en vivo."""
+        app = BotLauncherApp(config_path=self.config_path)
+        app.withdraw()
+        try:
+            app.perf_switches["cache_cv_ops"].select()
+            app.perf_switches["fast_select"].select()
+            app.perf_switches["parallel_perception"].deselect()
+            app.conditions_menu.set("3")
+            app._on_save_clicked()
+
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertTrue(saved["perf"]["cache_cv_ops"])
+            self.assertTrue(saved["perf"]["fast_select"])
+            self.assertFalse(saved["perf"]["parallel_perception"])
+            self.assertEqual(saved["loot_criteria"]["conditions_required"], 3)
+
+            app._append_log("18:35:59 | INFO | clashbot.perf | ⏱️ perf | total=41.65s | detector.deploy_zone=2.88s(4)\n")
+            app._append_log("18:37:12 | INFO | clashbot.perf | ⏱️ perf | total=43.65s | detector.deploy_zone=3.10s(4)\n")
+            summary_txt = app.perf_summary_label.cget("text")
+            self.assertIn("43.65s", summary_txt)
+            self.assertIn("p50: 42.65s", summary_txt)
+            self.assertIn("n=2", summary_txt)
         finally:
             try:
                 app.update_idletasks()

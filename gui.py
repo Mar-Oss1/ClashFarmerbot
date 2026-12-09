@@ -1,25 +1,46 @@
 """
 gui.py
-Lanzador independiente de ClashFarmerbot con CustomTkinter.
-Permite configurar y sincronizar parámetros en config/settings.json,
-iniciar/detener el bot en un subproceso independiente y visualizar
-los logs de ejecución en tiempo real sin bloquear la interfaz.
+Lanzador modular de ClashFarmerbot con CustomTkinter.
+Conecta controles de sesión, filtros de búsqueda, estrategia, economía y flags
+`perf.*` sobre config/settings.json sin editar JSON manualmente, y muestra
+telemetría en vivo (ataques, botín acumulado, `⏱️ perf` y logs).
 """
-import json
 import os
-import sys
-import subprocess
-import threading
 import queue
+import subprocess
+import sys
+import threading
 import time
 import traceback
-from pathlib import Path
-from typing import Optional, Callable
+from typing import Callable, Optional
 
 import customtkinter as ctk
 
-PROJECT_ROOT = str(Path(__file__).resolve().parent)
-CONFIG_PATH = os.path.join(PROJECT_ROOT, "config", "settings.json")
+from ui.components import (
+    KpiCard,
+    LabeledEntryRow,
+    SectionCard,
+    ToggleRow,
+    format_perf_summary,
+    parse_perf_line,
+)
+from ui.settings_store import (
+    CONFIG_PATH,
+    PERF_FLAG_KEYS,
+    PROJECT_ROOT,
+    load_settings_dict,
+    parse_non_negative_int,
+    sync_settings,
+)
+from ui.theme import (
+    THEME,
+    font_body,
+    font_caption,
+    font_mono,
+    font_section,
+    font_title,
+)
+
 GUI_ERROR_LOG_PATH = os.path.join(PROJECT_ROOT, "logs", "gui_error.log")
 
 
@@ -53,73 +74,6 @@ def _handle_uncaught_exception(exc_type, exc_value, exc_traceback):
 
 
 sys.excepthook = _handle_uncaught_exception
-
-
-def load_settings_dict(config_path: str = CONFIG_PATH) -> dict:
-    """Carga el archivo settings.json o devuelve estructura por defecto si no existe."""
-    if not os.path.exists(config_path):
-        return {}
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        print(f"Error cargando settings desde {config_path}: {e}", file=sys.stderr)
-        return {}
-
-
-def sync_settings(
-    config_path: str,
-    wall_upgrade_enabled: bool,
-    target_resource: str,
-    include_town_hall: bool,
-    min_gold: int,
-    min_elixir: int,
-    min_dark: int,
-    attack_strategy: str,
-    event_spam_mode: bool | None = None,
-) -> dict:
-    """
-    Sincroniza los valores ingresados en la GUI dentro de settings.json,
-    actualizando tanto economy, loot_criteria y attack para evitar desincronización.
-    """
-    settings = load_settings_dict(config_path)
-
-    # 1. Economy
-    econ = settings.setdefault("economy", {})
-    econ["wall_upgrade_enabled"] = bool(wall_upgrade_enabled)
-    econ["enable_wall_upgrade"] = bool(wall_upgrade_enabled)
-
-    # 2. Loot Criteria
-    norm_res = target_resource.strip().lower() if target_resource else "all"
-    loot = settings.setdefault("loot_criteria", {})
-    loot["target_resource"] = norm_res
-    loot["include_town_hall"] = bool(include_town_hall)
-    loot["min_gold"] = int(min_gold)
-    loot["min_elixir"] = int(min_elixir)
-    loot["min_dark_elixir"] = int(min_dark)
-    min_loot = loot.get("min_loot")
-    if not isinstance(min_loot, dict):
-        min_loot = {}
-    min_loot["gold"] = int(min_gold)
-    min_loot["elixir"] = int(min_elixir)
-    min_loot["dark"] = int(min_dark)
-    if "dark_elixir" in min_loot:
-        min_loot["dark_elixir"] = int(min_dark)
-    loot["min_loot"] = min_loot
-
-    # 3. Attack
-    atk = settings.setdefault("attack", {})
-    atk["target_resource"] = norm_res
-    atk["include_town_hall"] = bool(include_town_hall)
-    atk["attack_strategy"] = attack_strategy
-    if event_spam_mode is not None:
-        atk["event_spam_mode"] = bool(event_spam_mode)
-
-    # Guardar atómicamente o con indentación limpia
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(settings, f, indent=2, ensure_ascii=False)
-
-    return settings
 
 
 class BotProcessController:
@@ -178,17 +132,13 @@ class BotProcessController:
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
         try:
-            self.process = subprocess.Popen(
-                cmd,
-                **popen_kwargs,
-            )
+            self.process = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as e:
             log_gui_fatal_error(f"Fallo al ejecutar subprocess.Popen con comando: {cmd}", e)
             if self._log_callback:
                 self._log_callback(f"[ERROR] No se pudo lanzar el subproceso: {e}\n")
             return False
 
-        # Iniciar hilo de lectura de salida
         self._reader_thread = threading.Thread(target=self._stream_output, daemon=True)
         self._reader_thread.start()
         return True
@@ -236,7 +186,7 @@ class BotProcessController:
 
 
 class BotLauncherApp(ctk.CTk):
-    """Interfaz gráfica principal del lanzador con CustomTkinter."""
+    """Interfaz gráfica modular de ClashFarmerbot con CustomTkinter."""
 
     def __init__(self, config_path: str = CONFIG_PATH, telemetry_db_path: Optional[str] = None):
         super().__init__()
@@ -249,16 +199,16 @@ class BotLauncherApp(ctk.CTk):
         self._metrics_job: Optional[str] = None
         self._metrics_refreshing: bool = False
         self._latest_metrics: dict = {}
+        self._perf_samples: list[dict] = []
 
-        # Configuración estética
         ctk.set_appearance_mode("Dark")
         ctk.set_default_color_theme("blue")
 
-        self.title("ClashFarmerbot - Panel de Control & Lanzador")
-        self.geometry("900x750")
-        self.minsize(800, 650)
+        self.title("ClashFarmerbot — Centro de Control")
+        self.geometry("1040x820")
+        self.minsize(880, 680)
+        self.configure(fg_color=THEME.bg_canvas)
 
-        # Cargar valores iniciales desde settings.json
         self.settings = load_settings_dict(self.config_path)
 
         self._create_widgets()
@@ -266,163 +216,352 @@ class BotLauncherApp(ctk.CTk):
         self._poll_log_queue()
         self._schedule_metrics_refresh(delay_ms=250)
 
-        # Protocolo de cierre
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
 
     def _create_widgets(self):
-        # Frame superior: Título y estado
-        self.header_frame = ctk.CTkFrame(self, corner_radius=10)
-        self.header_frame.pack(fill="x", padx=15, pady=(15, 10))
+        # 1. Header Global + Acciones de Sesión
+        self.header_frame = ctk.CTkFrame(
+            self,
+            fg_color=THEME.bg_surface,
+            border_color=THEME.border_subtle,
+            border_width=1,
+            corner_radius=THEME.radius_md,
+        )
+        self.header_frame.pack(fill="x", padx=THEME.space_lg, pady=(THEME.space_md, THEME.space_sm))
+
+        left_hdr = ctk.CTkFrame(self.header_frame, fg_color="transparent")
+        left_hdr.pack(side="left", padx=THEME.space_lg, pady=THEME.space_md)
 
         self.title_label = ctk.CTkLabel(
-            self.header_frame,
+            left_hdr,
             text="⚡ CLASH FARMER BOT",
-            font=ctk.CTkFont(size=20, weight="bold")
+            font=font_title(),
+            text_color=THEME.text_primary,
         )
-        self.title_label.pack(side="left", padx=15, pady=10)
+        self.title_label.pack(anchor="w")
+        ctk.CTkLabel(
+            left_hdr,
+            text="Panel de control, telemetría y tuning de rendimiento",
+            font=font_caption(),
+            text_color=THEME.text_muted,
+        ).pack(anchor="w")
+
+        right_hdr = ctk.CTkFrame(self.header_frame, fg_color="transparent")
+        right_hdr.pack(side="right", padx=THEME.space_lg, pady=THEME.space_md)
 
         self.status_badge = ctk.CTkLabel(
-            self.header_frame,
+            right_hdr,
             text="● DETENIDO",
-            text_color="#FF4C4C",
-            font=ctk.CTkFont(size=14, weight="bold")
+            text_color=THEME.error,
+            font=ctk.CTkFont(size=13, weight="bold"),
         )
-        self.status_badge.pack(side="right", padx=15, pady=10)
+        self.status_badge.pack(side="left", padx=(0, THEME.space_md))
 
-        # Frame de Controles (Grid de 2 columnas)
-        self.controls_frame = ctk.CTkFrame(self, corner_radius=10)
-        self.controls_frame.pack(fill="x", padx=15, pady=5)
-        self.controls_frame.grid_columnconfigure((0, 1), weight=1)
-
-        # --- Columna Izquierda: Botín y Recurso Objetivo ---
-        self.col_left = ctk.CTkFrame(self.controls_frame, fg_color="transparent")
-        self.col_left.grid(row=0, column=0, padx=15, pady=10, sticky="nsew")
-
-        ctk.CTkLabel(
-            self.col_left, text="🎯 Recurso Objetivo:", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 2))
-
-        self.resource_menu = ctk.CTkSegmentedButton(
-            self.col_left,
-            values=["all", "gold", "elixir", "dark"],
+        self.save_btn = ctk.CTkButton(
+            right_hdr,
+            text="💾 Guardar Config",
+            width=130,
+            fg_color=THEME.accent_primary,
+            hover_color=THEME.accent_hover,
+            font=font_body(bold=True),
+            command=self._on_save_clicked,
         )
-        self.resource_menu.pack(fill="x", pady=(0, 10))
-
-        # Checkbox incluir Town Hall
-        self.th_switch = ctk.CTkCheckBox(
-            self.col_left,
-            text="Incluir Town Hall como objetivo de botín",
-            font=ctk.CTkFont(size=12)
-        )
-        self.th_switch.pack(anchor="w", pady=(0, 12))
-
-        # Mínimos individuales
-        ctk.CTkLabel(
-            self.col_left, text="💰 Mínimos de Botín para Atacar:", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 4))
-
-        min_grid = ctk.CTkFrame(self.col_left, fg_color="transparent")
-        min_grid.pack(fill="x")
-        min_grid.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(min_grid, text="Oro mín:").grid(row=0, column=0, sticky="w", pady=3)
-        self.entry_gold = ctk.CTkEntry(min_grid, placeholder_text="800000")
-        self.entry_gold.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=3)
-
-        ctk.CTkLabel(min_grid, text="Elixir mín:").grid(row=1, column=0, sticky="w", pady=3)
-        self.entry_elixir = ctk.CTkEntry(min_grid, placeholder_text="800000")
-        self.entry_elixir.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=3)
-
-        ctk.CTkLabel(min_grid, text="Oscuro mín:").grid(row=2, column=0, sticky="w", pady=3)
-        self.entry_dark = ctk.CTkEntry(min_grid, placeholder_text="7000")
-        self.entry_dark.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=3)
-
-        # --- Columna Derecha: Economía y Estrategia ---
-        self.col_right = ctk.CTkFrame(self.controls_frame, fg_color="transparent")
-        self.col_right.grid(row=0, column=1, padx=15, pady=10, sticky="nsew")
-
-        ctk.CTkLabel(
-            self.col_right, text="⚔️ Estrategia de Ataque:", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 2))
-
-        self.strategy_menu = ctk.CTkOptionMenu(
-            self.col_right,
-            values=["sneaky_farming", "edrag_rush"]
-        )
-        self.strategy_menu.pack(fill="x", pady=(0, 15))
-
-        ctk.CTkLabel(
-            self.col_right, text="🧱 Economía & Muros:", font=ctk.CTkFont(size=13, weight="bold")
-        ).pack(anchor="w", pady=(0, 2))
-
-        self.wall_upgrade_switch = ctk.CTkSwitch(
-            self.col_right,
-            text="Mejora automática de muros (wall_upgrade_enabled)",
-            font=ctk.CTkFont(size=12)
-        )
-        self.wall_upgrade_switch.pack(anchor="w", pady=(5, 8))
-
-        self.event_spam_switch = ctk.CTkSwitch(
-            self.col_right,
-            text="Modo Evento Navideño (event_spam_mode)",
-            font=ctk.CTkFont(size=12)
-        )
-        self.event_spam_switch.pack(anchor="w", pady=(0, 15))
-
-        # Frame de Botones de Acción
-        self.btn_frame = ctk.CTkFrame(self, corner_radius=10)
-        self.btn_frame.pack(fill="x", padx=15, pady=5)
-        self.btn_frame.grid_columnconfigure((0, 1, 2), weight=1)
+        self.save_btn.pack(side="left", padx=(0, THEME.space_sm))
 
         self.start_btn = ctk.CTkButton(
-            self.btn_frame,
+            right_hdr,
             text="▶ INICIAR BOT",
-            fg_color="#28a745",
-            hover_color="#218838",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            command=self._on_start_clicked
+            width=135,
+            fg_color=THEME.success,
+            hover_color=THEME.success_hover,
+            font=font_body(bold=True),
+            command=self._on_start_clicked,
         )
-        self.start_btn.grid(row=0, column=0, padx=10, pady=10, sticky="ew")
+        self.start_btn.pack(side="left", padx=(0, THEME.space_sm))
 
         self.stop_btn = ctk.CTkButton(
-            self.btn_frame,
+            right_hdr,
             text="⏹ DETENER BOT",
-            fg_color="#dc3545",
-            hover_color="#c82333",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            width=135,
+            fg_color=THEME.error,
+            hover_color=THEME.error_hover,
+            font=font_body(bold=True),
             state="disabled",
-            command=self._on_stop_clicked
+            command=self._on_stop_clicked,
         )
-        self.stop_btn.grid(row=0, column=1, padx=10, pady=10, sticky="ew")
+        self.stop_btn.pack(side="left", padx=(0, THEME.space_sm))
 
         self.clear_btn = ctk.CTkButton(
-            self.btn_frame,
-            text="🗑 Limpiar Consola",
-            fg_color="#6c757d",
-            hover_color="#5a6268",
-            command=self._clear_logs
+            right_hdr,
+            text="🗑 Limpiar",
+            width=95,
+            fg_color=THEME.neutral_btn,
+            hover_color=THEME.neutral_btn_hover,
+            font=font_body(),
+            command=self._clear_logs,
         )
-        self.clear_btn.grid(row=0, column=2, padx=10, pady=10, sticky="ew")
+        self.clear_btn.pack(side="left")
 
-        # Pestañas inferiores: Logs en Vivo y Estadísticas (Telemetría SQLite)
-        self.main_tabview = ctk.CTkTabview(self, corner_radius=10)
-        self.main_tabview.pack(fill="both", expand=True, padx=15, pady=(5, 15))
+        # 2. Franja de Telemetría Rápida y Resumen `⏱️ perf`
+        self.telemetry_strip = ctk.CTkFrame(
+            self,
+            fg_color=THEME.bg_surface,
+            border_color=THEME.border_subtle,
+            border_width=1,
+            corner_radius=THEME.radius_md,
+        )
+        self.telemetry_strip.pack(fill="x", padx=THEME.space_lg, pady=(0, THEME.space_sm))
+        self.telemetry_strip.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        self.session_kpi_attacks = KpiCard(self.telemetry_strip, "Ataques (sesión)", "0")
+        self.session_kpi_attacks.grid(row=0, column=0, padx=(THEME.space_md, THEME.space_xs), pady=THEME.space_sm, sticky="ew")
+
+        self.session_kpi_gold = KpiCard(self.telemetry_strip, "Oro acumulado", "0")
+        self.session_kpi_gold.grid(row=0, column=1, padx=THEME.space_xs, pady=THEME.space_sm, sticky="ew")
+
+        self.session_kpi_elixir = KpiCard(self.telemetry_strip, "Elixir acumulado", "0")
+        self.session_kpi_elixir.grid(row=0, column=2, padx=THEME.space_xs, pady=THEME.space_sm, sticky="ew")
+
+        self.session_kpi_dark = KpiCard(self.telemetry_strip, "Oscuro acumulado", "0")
+        self.session_kpi_dark.grid(row=0, column=3, padx=(THEME.space_xs, THEME.space_md), pady=THEME.space_sm, sticky="ew")
+
+        self.perf_summary_label = ctk.CTkLabel(
+            self.telemetry_strip,
+            text="⏱️ perf | Sin muestras en esta sesión aún",
+            font=font_mono(11),
+            text_color=THEME.text_secondary,
+        )
+        self.perf_summary_label.grid(
+            row=1, column=0, columnspan=4, sticky="w", padx=THEME.space_md, pady=(0, THEME.space_sm)
+        )
+
+        # 3. Centro de Trabajo Modular (Configuración + Logs/Estadísticas)
+        self.config_tabview = ctk.CTkTabview(
+            self,
+            fg_color=THEME.bg_surface,
+            border_color=THEME.border_subtle,
+            border_width=1,
+            corner_radius=THEME.radius_md,
+            height=290,
+        )
+        self.config_tabview.pack(fill="x", padx=THEME.space_lg, pady=(0, THEME.space_sm))
+
+        self.tab_search = self.config_tabview.add("🔍 Búsqueda y Objetivos")
+        self.tab_strategy = self.config_tabview.add("⚔️ Estrategia y Despliegue")
+        self.tab_perf = self.config_tabview.add("⚡ Rendimiento (perf.*)")
+
+        self._build_search_tab(self.tab_search)
+        self._build_strategy_tab(self.tab_strategy)
+        self._build_perf_tab(self.tab_perf)
+
+        # 4. Panel Inferior: Logs en Vivo y Estadísticas SQLite
+        self.main_tabview = ctk.CTkTabview(
+            self,
+            fg_color=THEME.bg_surface,
+            border_color=THEME.border_subtle,
+            border_width=1,
+            corner_radius=THEME.radius_md,
+        )
+        self.main_tabview.pack(fill="both", expand=True, padx=THEME.space_lg, pady=(0, THEME.space_md))
 
         self.tab_logs = self.main_tabview.add("📜 Logs en Vivo")
         self.tab_stats = self.main_tabview.add("📊 Estadísticas")
 
-        # --- Tab 1: Logs en Vivo ---
-        self.log_textbox = ctk.CTkTextbox(
-            self.tab_logs,
-            wrap="char",
-            font=ctk.CTkFont(family="Consolas", size=12)
+        self._build_logs_tab(self.tab_logs)
+        self._build_stats_tab(self.tab_stats)
+
+    def _build_search_tab(self, parent):
+        parent.grid_columnconfigure((0, 1), weight=1)
+
+        card_targets = SectionCard(
+            parent,
+            "🎯 Recurso y Filtro de Aldeas",
+            "Define qué botín priorizar y si se incluye el Town Hall.",
         )
-        self.log_textbox.pack(fill="both", expand=True, padx=6, pady=6)
+        card_targets.grid(row=0, column=0, padx=(THEME.space_sm, THEME.space_xs), pady=THEME.space_sm, sticky="nsew")
+
+        ctk.CTkLabel(card_targets.body, text="Recurso objetivo:", font=font_body(), text_color=THEME.text_secondary).pack(
+            anchor="w", pady=(0, THEME.space_xs)
+        )
+        self.resource_menu = ctk.CTkSegmentedButton(card_targets.body, values=["all", "gold", "elixir", "dark"])
+        self.resource_menu.pack(fill="x", pady=(0, THEME.space_md))
+
+        self.th_switch = ctk.CTkCheckBox(
+            card_targets.body,
+            text="Incluir Town Hall como objetivo de botín",
+            font=font_body(),
+            text_color=THEME.text_primary,
+        )
+        self.th_switch.pack(anchor="w", pady=(0, THEME.space_sm))
+
+        self.search_only_switch = ctk.CTkSwitch(
+            card_targets.body,
+            text="Modo Solo Búsqueda (debug.search_only)",
+            font=font_body(),
+            text_color=THEME.text_primary,
+            progress_color=THEME.warning,
+        )
+        self.search_only_switch.pack(anchor="w", pady=(THEME.space_xs, 0))
+
+        card_thresh = SectionCard(
+            parent,
+            "💰 Umbrales Mínimos de Botín",
+            "Criterios mínimos y número de condiciones requeridas para atacar.",
+        )
+        card_thresh.grid(row=0, column=1, padx=(THEME.space_xs, THEME.space_sm), pady=THEME.space_sm, sticky="nsew")
+
+        gold_row = LabeledEntryRow(card_thresh.body, "Oro mínimo:", placeholder="700000")
+        gold_row.pack(fill="x", pady=THEME.space_xs)
+        self.entry_gold = gold_row.entry
+
+        elixir_row = LabeledEntryRow(card_thresh.body, "Elixir mínimo:", placeholder="700000")
+        elixir_row.pack(fill="x", pady=THEME.space_xs)
+        self.entry_elixir = elixir_row.entry
+
+        dark_row = LabeledEntryRow(card_thresh.body, "Oscuro mínimo:", placeholder="7000")
+        dark_row.pack(fill="x", pady=THEME.space_xs)
+        self.entry_dark = dark_row.entry
+
+        cond_row = ctk.CTkFrame(card_thresh.body, fg_color="transparent")
+        cond_row.pack(fill="x", pady=(THEME.space_sm, 0))
+        ctk.CTkLabel(
+            cond_row, text="Condiciones mínimas (1-3):", font=font_body(), text_color=THEME.text_secondary
+        ).pack(side="left", padx=(0, THEME.space_md))
+        self.conditions_menu = ctk.CTkSegmentedButton(cond_row, values=["1", "2", "3"], width=150)
+        self.conditions_menu.pack(side="right")
+
+    def _build_strategy_tab(self, parent):
+        parent.grid_columnconfigure((0, 1), weight=1)
+
+        card_strat = SectionCard(
+            parent,
+            "⚔️ Estrategia, Economía y Sesión",
+            "Selector de ejército y límites de ejecución.",
+        )
+        card_strat.grid(row=0, column=0, padx=(THEME.space_sm, THEME.space_xs), pady=THEME.space_sm, sticky="nsew")
+
+        ctk.CTkLabel(card_strat.body, text="Ejército activo:", font=font_body(), text_color=THEME.text_secondary).pack(
+            anchor="w", pady=(0, THEME.space_xs)
+        )
+        self.strategy_menu = ctk.CTkOptionMenu(card_strat.body, values=["sneaky_farming", "edrag_rush"])
+        self.strategy_menu.pack(fill="x", pady=(0, THEME.space_md))
+
+        self.wall_upgrade_switch = ctk.CTkSwitch(
+            card_strat.body,
+            text="Mejora automática de muros (wall_upgrade_enabled)",
+            font=font_body(),
+            text_color=THEME.text_primary,
+        )
+        self.wall_upgrade_switch.pack(anchor="w", pady=(0, THEME.space_sm))
+
+        self.event_spam_switch = ctk.CTkSwitch(
+            card_strat.body,
+            text="Modo Evento (event_spam_mode)",
+            font=font_body(),
+            text_color=THEME.text_primary,
+        )
+        self.event_spam_switch.pack(anchor="w", pady=(0, THEME.space_md))
+
+        max_atk_row = LabeledEntryRow(card_strat.body, "Máx ataques (0 = ∞):", placeholder="0", entry_width=90)
+        max_atk_row.pack(fill="x", pady=THEME.space_xs)
+        self.entry_max_attacks = max_atk_row.entry
+
+        max_dur_row = LabeledEntryRow(card_strat.body, "Máx duración min (0 = ∞):", placeholder="0", entry_width=90)
+        max_dur_row.pack(fill="x", pady=THEME.space_xs)
+        self.entry_max_duration = max_dur_row.entry
+
+        card_ops = SectionCard(
+            parent,
+            "🎛️ Ajustes Operativos de Despliegue",
+            "Controla uso de héroes, rompemuros, hechizos y paneo panorámico.",
+        )
+        card_ops.grid(row=0, column=1, padx=(THEME.space_xs, THEME.space_sm), pady=THEME.space_sm, sticky="nsew")
+
+        heroes_row = ToggleRow(card_ops.body, "Desplegar héroes de vanguardia (use_heroes)")
+        heroes_row.pack(fill="x", pady=THEME.space_xs)
+        self.use_heroes_switch = heroes_row.switch
+
+        swb_row = ToggleRow(card_ops.body, "Usar Súper Rompemuros (use_super_wall_breakers)")
+        swb_row.pack(fill="x", pady=THEME.space_xs)
+        self.use_swb_switch = swb_row.switch
+
+        spells_row = ToggleRow(card_ops.body, "Usar hechizos Jump / Haste / Rage (use_spells)")
+        spells_row.pack(fill="x", pady=THEME.space_xs)
+        self.use_spells_switch = spells_row.switch
+
+        pan_row = ToggleRow(card_ops.body, "Activar paneo de flancos (enable_camera_pan)")
+        pan_row.pack(fill="x", pady=THEME.space_xs)
+        self.camera_pan_switch = pan_row.switch
+
+    def _build_perf_tab(self, parent):
+        parent.grid_columnconfigure((0, 1), weight=1)
+
+        card_cv = SectionCard(
+            parent,
+            "⚡ Optimizaciones CV y Toques (F1–F3)",
+            "Flags validados en vivo sin alterar reglas de negocio.",
+        )
+        card_cv.grid(row=0, column=0, padx=(THEME.space_sm, THEME.space_xs), pady=THEME.space_sm, sticky="nsew")
+
+        card_ort = SectionCard(
+            parent,
+            "🧠 Inferencia y Concurrencia",
+            "Control de caché de máscaras ONNX y paralelismo.",
+        )
+        card_ort.grid(row=0, column=1, padx=(THEME.space_xs, THEME.space_sm), pady=THEME.space_sm, sticky="nsew")
+
+        self.perf_switches: dict[str, ctk.CTkSwitch] = {}
+        perf_specs = [
+            (
+                card_cv.body,
+                "cache_cv_ops",
+                "Memoizar camera_shift y máscaras CV (cache_cv_ops)",
+                "Caché LRU(8) por fingerprint y máscara binaria precomputada.",
+            ),
+            (
+                card_cv.body,
+                "fast_select",
+                "Selección y paneos rápidos ADB (fast_select)",
+                "Usa fast_tap y swipe_abs sin d.shell.",
+            ),
+            (
+                card_cv.body,
+                "shift_pyramid",
+                "MatchTemplate piramidal 0.5x (shift_pyramid)",
+                "Reduce el costo de cv.camera_shift con refinamiento ±2 px.",
+            ),
+            (
+                card_ort.body,
+                "dz_reuse_mask",
+                "Reutilizar last_mask en DeployZone (dz_reuse_mask)",
+                "Evita re-inferencia ONNX sobre el mismo frame en get_boundary_polygons.",
+            ),
+            (
+                card_ort.body,
+                "parallel_perception",
+                "Percepción paralela (parallel_perception)",
+                "Recomendado mantener en OFF en CPUs con pocos P-cores.",
+            ),
+        ]
+        for container, key, label, desc in perf_specs:
+            row = ToggleRow(container, label, desc)
+            row.pack(fill="x", pady=THEME.space_xs)
+            self.perf_switches[key] = row.switch
+
+    def _build_logs_tab(self, parent):
+        self.log_textbox = ctk.CTkTextbox(
+            parent,
+            wrap="char",
+            font=font_mono(12),
+            fg_color=THEME.bg_canvas,
+            text_color=THEME.text_primary,
+        )
+        self.log_textbox.pack(fill="both", expand=True, padx=THEME.space_sm, pady=THEME.space_sm)
         self.log_textbox.configure(state="disabled")
 
-        # --- Tab 2: Estadísticas de Telemetría ---
-        stats_toolbar = ctk.CTkFrame(self.tab_stats, fg_color="transparent")
-        stats_toolbar.pack(fill="x", padx=8, pady=(6, 4))
+    def _build_stats_tab(self, parent):
+        stats_toolbar = ctk.CTkFrame(parent, fg_color="transparent")
+        stats_toolbar.pack(fill="x", padx=THEME.space_sm, pady=(THEME.space_sm, THEME.space_xs))
 
         self.stats_scope_menu = ctk.CTkSegmentedButton(
             stats_toolbar,
@@ -436,12 +575,14 @@ class BotLauncherApp(ctk.CTk):
             stats_toolbar,
             text="🔄 Refrescar",
             width=120,
+            fg_color=THEME.neutral_btn,
+            hover_color=THEME.neutral_btn_hover,
             command=self._refresh_metrics_async,
         )
         self.refresh_stats_btn.pack(side="right")
 
-        kpi_grid = ctk.CTkFrame(self.tab_stats, corner_radius=8)
-        kpi_grid.pack(fill="x", padx=8, pady=4)
+        kpi_grid = ctk.CTkFrame(parent, fg_color=THEME.bg_surface_alt, corner_radius=THEME.radius_sm)
+        kpi_grid.pack(fill="x", padx=THEME.space_sm, pady=THEME.space_xs)
         kpi_grid.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         self.stat_labels: dict[str, ctk.CTkLabel] = {}
@@ -457,104 +598,146 @@ class BotLauncherApp(ctk.CTk):
         ]
         for key, title, r, c in kpi_specs:
             cell = ctk.CTkFrame(kpi_grid, fg_color="transparent")
-            cell.grid(row=r, column=c, padx=8, pady=6, sticky="ew")
-            ctk.CTkLabel(cell, text=title, font=ctk.CTkFont(size=11), text_color="#A0A0A0").pack(anchor="w")
-            val_lbl = ctk.CTkLabel(cell, text="0", font=ctk.CTkFont(size=14, weight="bold"))
+            cell.grid(row=r, column=c, padx=THEME.space_sm, pady=THEME.space_xs, sticky="ew")
+            ctk.CTkLabel(cell, text=title, font=font_caption(), text_color=THEME.text_muted).pack(anchor="w")
+            val_lbl = ctk.CTkLabel(cell, text="0", font=font_section(), text_color=THEME.text_primary)
             val_lbl.pack(anchor="w")
             self.stat_labels[key] = val_lbl
 
         ctk.CTkLabel(
-            self.tab_stats,
+            parent,
             text="📋 Desglose por motivo de cierre (end_reason):",
-            font=ctk.CTkFont(size=12, weight="bold"),
-        ).pack(anchor="w", padx=10, pady=(6, 2))
+            font=font_body(bold=True),
+            text_color=THEME.text_secondary,
+        ).pack(anchor="w", padx=THEME.space_md, pady=(THEME.space_xs, 2))
 
         self.end_reason_textbox = ctk.CTkTextbox(
-            self.tab_stats,
-            height=110,
+            parent,
+            height=95,
             wrap="none",
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=font_mono(12),
+            fg_color=THEME.bg_canvas,
+            text_color=THEME.text_primary,
         )
-        self.end_reason_textbox.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.end_reason_textbox.pack(fill="both", expand=True, padx=THEME.space_sm, pady=(0, THEME.space_sm))
         self.end_reason_textbox.configure(state="disabled")
 
-    def _load_values_into_ui(self):
-        """Carga la configuración actual en los widgets de la GUI."""
-        econ = self.settings.get("economy", {})
-        wall_enabled = econ.get("wall_upgrade_enabled", econ.get("enable_wall_upgrade", False))
-        if wall_enabled:
-            self.wall_upgrade_switch.select()
+    @staticmethod
+    def _set_switch(widget, enabled: bool) -> None:
+        if enabled:
+            widget.select()
         else:
-            self.wall_upgrade_switch.deselect()
+            widget.deselect()
+
+    @staticmethod
+    def _set_entry(entry: ctk.CTkEntry, value: str) -> None:
+        entry.delete(0, "end")
+        entry.insert(0, value)
+
+    def _load_values_into_ui(self):
+        """Carga la configuración actual en todos los widgets de la GUI."""
+        econ = self.settings.get("economy", {})
+        self._set_switch(
+            self.wall_upgrade_switch,
+            bool(econ.get("wall_upgrade_enabled", econ.get("enable_wall_upgrade", False))),
+        )
 
         loot = self.settings.get("loot_criteria", {})
-        target_res = loot.get("target_resource", self.settings.get("attack", {}).get("target_resource", "all"))
-        if target_res in ["all", "gold", "elixir", "dark"]:
-            self.resource_menu.set(target_res)
-        else:
-            self.resource_menu.set("all")
+        atk = self.settings.get("attack", {})
+        target_res = loot.get("target_resource", atk.get("target_resource", "all"))
+        self.resource_menu.set(target_res if target_res in ["all", "gold", "elixir", "dark"] else "all")
 
-        inc_th = loot.get("include_town_hall", self.settings.get("attack", {}).get("include_town_hall", True))
-        if inc_th:
-            self.th_switch.select()
-        else:
-            self.th_switch.deselect()
+        self._set_switch(self.th_switch, bool(loot.get("include_town_hall", atk.get("include_town_hall", True))))
+        self._set_switch(self.search_only_switch, bool(self.settings.get("debug", {}).get("search_only", False)))
 
-        self.entry_gold.insert(0, str(loot.get("min_gold", 800000)))
-        self.entry_elixir.insert(0, str(loot.get("min_elixir", 800000)))
-        self.entry_dark.insert(0, str(loot.get("min_dark_elixir", 7000)))
+        self._set_entry(self.entry_gold, str(loot.get("min_gold", 700000)))
+        self._set_entry(self.entry_elixir, str(loot.get("min_elixir", 700000)))
+        self._set_entry(self.entry_dark, str(loot.get("min_dark_elixir", 7000)))
+        cond_req = parse_non_negative_int(loot.get("conditions_required", 2), 2, minimum=1, maximum=3)
+        self.conditions_menu.set(str(cond_req))
 
-        atk_strat = self.settings.get("attack", {}).get("attack_strategy", "sneaky_farming")
-        if atk_strat in ["sneaky_farming", "edrag_rush"]:
-            self.strategy_menu.set(atk_strat)
-        else:
-            self.strategy_menu.set("sneaky_farming")
+        atk_strat = atk.get("attack_strategy", "sneaky_farming")
+        self.strategy_menu.set(atk_strat if atk_strat in ["sneaky_farming", "edrag_rush"] else "sneaky_farming")
+        self._set_switch(self.event_spam_switch, bool(atk.get("event_spam_mode", False)))
+        self._set_switch(self.use_heroes_switch, bool(atk.get("use_heroes", True)))
+        self._set_switch(self.use_swb_switch, bool(atk.get("use_super_wall_breakers", True)))
+        self._set_switch(self.use_spells_switch, bool(atk.get("use_spells", True)))
+        self._set_switch(self.camera_pan_switch, bool(atk.get("enable_camera_pan", True)))
 
-        if bool(self.settings.get("attack", {}).get("event_spam_mode", False)):
-            self.event_spam_switch.select()
-        else:
-            self.event_spam_switch.deselect()
+        limits = self.settings.get("session_limits", {})
+        self._set_entry(self.entry_max_attacks, str(limits.get("max_attacks", 0)))
+        self._set_entry(self.entry_max_duration, str(limits.get("max_duration_min", 0)))
+
+        perf = self.settings.get("perf", {})
+        for key, sw in self.perf_switches.items():
+            self._set_switch(sw, bool(perf.get(key, False)))
 
     def _get_current_ui_values(self) -> dict:
         """Obtiene y valida los valores actualmente ingresados en la interfaz."""
-        def _parse_int(val_str: str, default: int) -> int:
-            try:
-                cleaned = "".join(ch for ch in val_str if ch.isdigit())
-                return int(cleaned) if cleaned else default
-            except Exception:
-                return default
-
         return {
             "wall_upgrade_enabled": bool(self.wall_upgrade_switch.get()),
             "target_resource": self.resource_menu.get() or "all",
             "include_town_hall": bool(self.th_switch.get()),
-            "min_gold": _parse_int(self.entry_gold.get(), 800000),
-            "min_elixir": _parse_int(self.entry_elixir.get(), 800000),
-            "min_dark": _parse_int(self.entry_dark.get(), 7000),
+            "search_only": bool(self.search_only_switch.get()),
+            "min_gold": parse_non_negative_int(self.entry_gold.get(), 700000, minimum=0),
+            "min_elixir": parse_non_negative_int(self.entry_elixir.get(), 700000, minimum=0),
+            "min_dark": parse_non_negative_int(self.entry_dark.get(), 7000, minimum=0),
+            "conditions_required": parse_non_negative_int(self.conditions_menu.get(), 2, minimum=1, maximum=3),
             "attack_strategy": self.strategy_menu.get() or "sneaky_farming",
             "event_spam_mode": bool(self.event_spam_switch.get()),
+            "max_attacks": parse_non_negative_int(self.entry_max_attacks.get(), 0, minimum=0),
+            "max_duration_min": parse_non_negative_int(self.entry_max_duration.get(), 0, minimum=0),
+            "use_heroes": bool(self.use_heroes_switch.get()),
+            "use_super_wall_breakers": bool(self.use_swb_switch.get()),
+            "use_spells": bool(self.use_spells_switch.get()),
+            "enable_camera_pan": bool(self.camera_pan_switch.get()),
+            "perf_flags": {k: bool(self.perf_switches[k].get()) for k in PERF_FLAG_KEYS},
         }
+
+    def _save_ui_to_settings(self) -> dict:
+        ui_vals = self._get_current_ui_values()
+        self.settings = sync_settings(
+            config_path=self.config_path,
+            wall_upgrade_enabled=ui_vals["wall_upgrade_enabled"],
+            target_resource=ui_vals["target_resource"],
+            include_town_hall=ui_vals["include_town_hall"],
+            min_gold=ui_vals["min_gold"],
+            min_elixir=ui_vals["min_elixir"],
+            min_dark=ui_vals["min_dark"],
+            attack_strategy=ui_vals["attack_strategy"],
+            event_spam_mode=ui_vals["event_spam_mode"],
+            conditions_required=ui_vals["conditions_required"],
+            search_only=ui_vals["search_only"],
+            max_attacks=ui_vals["max_attacks"],
+            max_duration_min=ui_vals["max_duration_min"],
+            use_heroes=ui_vals["use_heroes"],
+            use_super_wall_breakers=ui_vals["use_super_wall_breakers"],
+            use_spells=ui_vals["use_spells"],
+            enable_camera_pan=ui_vals["enable_camera_pan"],
+            perf_flags=ui_vals["perf_flags"],
+        )
+        return ui_vals
+
+    def _on_save_clicked(self):
+        """Guarda manualmente la configuración actual sin arrancar el bot."""
+        try:
+            ui_vals = self._save_ui_to_settings()
+            self._append_log(
+                f"[GUI] 💾 Configuración guardada: resource={ui_vals['target_resource']} | "
+                f"estrategia={ui_vals['attack_strategy']} | "
+                f"perf={sum(1 for v in ui_vals['perf_flags'].values() if v)}/{len(PERF_FLAG_KEYS)} activos\n"
+            )
+        except Exception as e:
+            log_gui_fatal_error(f"Error guardando settings.json en _on_save_clicked: {e}", e)
+            self._append_log(f"[GUI] ❌ Error guardando settings.json: {e}\n")
 
     def _on_start_clicked(self):
         """Sincroniza configuración en settings.json y arranca el subproceso."""
         if self.controller.is_running:
             return
 
-        ui_vals = self._get_current_ui_values()
-
-        # 1. Guardar y sincronizar en config/settings.json
         try:
-            sync_settings(
-                config_path=self.config_path,
-                wall_upgrade_enabled=ui_vals["wall_upgrade_enabled"],
-                target_resource=ui_vals["target_resource"],
-                include_town_hall=ui_vals["include_town_hall"],
-                min_gold=ui_vals["min_gold"],
-                min_elixir=ui_vals["min_elixir"],
-                min_dark=ui_vals["min_dark"],
-                attack_strategy=ui_vals["attack_strategy"],
-                event_spam_mode=ui_vals["event_spam_mode"],
-            )
+            ui_vals = self._save_ui_to_settings()
             self._append_log("[GUI] ✅ Configuración sincronizada y guardada en settings.json\n")
             self._append_log(
                 f"[GUI] ⚙️ Parámetros: resource={ui_vals['target_resource']} | "
@@ -568,15 +751,14 @@ class BotLauncherApp(ctk.CTk):
             self._append_log(f"[GUI] ❌ Error sincronizando settings.json: {e}\n")
             return
 
-        # 2. Iniciar subproceso
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        self.status_badge.configure(text="● EJECUTANDO", text_color="#28a745")
+        self.status_badge.configure(text="● EJECUTANDO", text_color=THEME.success)
 
         try:
             success = self.controller.start(
                 log_callback=self._queue_log,
-                exit_callback=self._on_process_exited
+                exit_callback=self._on_process_exited,
             )
             if not success:
                 self._append_log("[GUI] ❌ Error al iniciar main.py\n")
@@ -612,7 +794,7 @@ class BotLauncherApp(ctk.CTk):
         """Restaura los botones al estado detenido."""
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
-        self.status_badge.configure(text="● DETENIDO", text_color="#FF4C4C")
+        self.status_badge.configure(text="● DETENIDO", text_color=THEME.error)
 
     def _queue_log(self, text: str):
         """Encola el log desde cualquier hilo."""
@@ -634,7 +816,13 @@ class BotLauncherApp(ctk.CTk):
             self._poll_job = self.after(50, self._poll_log_queue)
 
     def _append_log(self, text: str):
-        """Inserta texto en la caja de texto y hace scroll automático al final."""
+        """Inserta texto en la caja de texto, actualiza resumen `⏱️ perf` y hace scroll al final."""
+        parsed = parse_perf_line(text)
+        if parsed is not None:
+            self._perf_samples.append(parsed)
+            if hasattr(self, "perf_summary_label"):
+                self.perf_summary_label.configure(text=f"⏱️ perf | {format_perf_summary(self._perf_samples)}")
+
         self.log_textbox.configure(state="normal")
         self.log_textbox.insert("end", text)
         self.log_textbox.see("end")
@@ -674,6 +862,7 @@ class BotLauncherApp(ctk.CTk):
             metrics = {}
             try:
                 from core.telemetry import Telemetry
+
                 tel = Telemetry(db_path=self.telemetry_db_path, read_only=True)
                 metrics = tel.get_dashboard_metrics()
             except Exception:
@@ -689,11 +878,19 @@ class BotLauncherApp(ctk.CTk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_metrics_to_ui(self, metrics: dict):
-        """Renderiza el diccionario de métricas en la pestaña Estadísticas."""
+        """Renderiza el diccionario de métricas en la franja superior y en Estadísticas."""
         if not getattr(self, "_is_active", True) or not hasattr(self, "stat_labels"):
             return
         if metrics:
             self._latest_metrics = metrics
+
+        session_data = (self._latest_metrics or {}).get("session", {})
+        if hasattr(self, "session_kpi_attacks"):
+            self.session_kpi_attacks.set_value(str(session_data.get("total_attacks", 0)))
+            self.session_kpi_gold.set_value(f"{session_data.get('total_gold', 0):,}")
+            self.session_kpi_elixir.set_value(f"{session_data.get('total_elixir', 0):,}")
+            self.session_kpi_dark.set_value(f"{session_data.get('total_dark', 0):,}")
+
         scope = "historical" if self.stats_scope_menu.get() == "Histórico" else "session"
         data = (self._latest_metrics or {}).get(scope, {})
 
@@ -749,11 +946,12 @@ def main():
         if sys.platform == "win32":
             try:
                 import ctypes
+
                 ctypes.windll.user32.MessageBoxW(
                     0,
                     f"Error fatal iniciando ClashFarmerbot GUI:\n\n{e}\n\nRevisa logs/gui_error.log para más información.",
                     "ClashFarmerbot - Error de Arranque",
-                    0x10,  # MB_ICONERROR
+                    0x10,
                 )
             except Exception:
                 pass
