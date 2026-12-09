@@ -379,7 +379,7 @@
     "parallel_perception": false,
     "cache_cv_ops": true,
     "fast_select": true,
-    "dz_reuse_mask": false,
-    "shift_pyramid": false
+    "dz_reuse_mask": true,
+    "shift_pyramid": true
   }
 }
