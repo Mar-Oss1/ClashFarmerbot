@@ -43,3 +43,7 @@ colab_bundle_yolo/*.zip
 logs/tier_debug/
 models/*_backup.onnx
 logs/telemetry.db
+
+.agents/
+.gemini/
+ejemplos/img/
