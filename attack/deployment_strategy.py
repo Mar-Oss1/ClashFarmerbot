@@ -1612,8 +1612,8 @@ class DeploymentStrategy:
     # Zona segura calibrada para evitar HUD superior (y < 138) y barra inferior de tropas (y > 845)
     _SAFE_X_MIN = 120
     _SAFE_X_MAX = 2280
-    _SAFE_Y_MIN = 138
-    _SAFE_Y_MAX = 845
+    _SAFE_Y_MIN = 65
+    _SAFE_Y_MAX = 880
 
     @staticmethod
     def has_red_zone_warning(screen: np.ndarray | None) -> bool:

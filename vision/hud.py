@@ -34,13 +34,13 @@ def _build_battle_hud_mask_cached(
     mask[y1_bar:, :] = 255
 
     # 3. Botón 'Terminar Batalla' (esquina inferior izquierda)
-    y1_eb, y2_eb = int(730 * scale_y), int(885 * scale_y)
+    y1_eb, y2_eb = int(730 * scale_y), int(888 * scale_y)
     x1_eb, x2_eb = 0, int(360 * scale_x)
     mask[y1_eb:y2_eb, x1_eb:x2_eb] = 255
 
     # 4. Botón 'Siguiente' / menú lateral derecho
-    y1_next, y2_next = int(850 * scale_y), int(980 * scale_y)
-    x1_next = int(2040 * scale_x)
+    y1_next, y2_next = int(660 * scale_y), int(888 * scale_y)
+    x1_next = int(2000 * scale_x)
     mask[y1_next:y2_next, x1_next:] = 255
 
     # 5. Medidores superiores (Loot superior izquierdo incl. iconos de monedas, recursos superior derecho)

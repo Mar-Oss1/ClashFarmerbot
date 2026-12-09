@@ -86,7 +86,7 @@ class TestDeployZoneDetector(unittest.TestCase):
         from core.config import SETTINGS
         from vision.hud import get_battle_hud_mask
 
-        self.assertLessEqual(int(SETTINGS["attack"]["safe_drop_y_max"]), 750)
+        self.assertLessEqual(int(SETTINGS["attack"]["safe_drop_y_max"]), 885)
 
         hud = get_battle_hud_mask(1080, 2400)
         # Zona sobre Boost Heroes y tarjetas de héroes debe estar bloqueada

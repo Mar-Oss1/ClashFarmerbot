@@ -253,8 +253,8 @@
       "west"
     ],
     "min_unreached_targets_for_pan": 1,
-    "safe_drop_y_min": 140,
-    "safe_drop_y_max": 750
+    "safe_drop_y_min": 65,
+    "safe_drop_y_max": 880
   },
   "humanizer": {
     "tap_jitter_px": 10,
