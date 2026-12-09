@@ -50,9 +50,6 @@ class ZoneQuotaExecutor:
             return False
         if hud_mask[py, px] > 0:
             return False
-        if red_contour is not None and len(red_contour) >= 3:
-            if cv2.pointPolygonTest(red_contour, (float(px), float(py)), True) > -min(6.0, float(legal_margin_px)):
-                return False
         for det in valid_dets:
             bx1, by1, bx2, by2 = getattr(det, "bbox_xyxy", (0, 0, -1, -1))
             if (bx1 - 8) <= px <= (bx2 + 8) and (by1 - 8) <= py <= (by2 + 8):
@@ -68,6 +65,9 @@ class ZoneQuotaExecutor:
                 else None
             )
             active_has_forbidden = bool(active_b is not None and np.any(active_b != 0))
+        if (active_b is None or not active_has_forbidden) and red_contour is not None and len(red_contour) >= 3:
+            if cv2.pointPolygonTest(red_contour, (float(px), float(py)), True) > -min(6.0, float(legal_margin_px)):
+                return False
         active_d = override_dz if override_dz is not None else dz_live
         if active_b is not None and active_has_forbidden:
             if not (0 <= py < active_b.shape[0] and 0 <= px < active_b.shape[1]):
@@ -167,6 +167,11 @@ class ZoneQuotaExecutor:
             else None
         )
         has_clean_forbidden = bool(binary_clean_mask is not None and np.any(binary_clean_mask != 0))
+        prep_clean_mask = (
+            _geometry.sanitize_deploy_mask(clean_mask, settings_cfg=cfg)
+            if clean_mask is not None and has_clean_forbidden
+            else None
+        )
         safe_bounds_eval = (s._SAFE_X_MIN, safe_y_min, s._SAFE_X_MAX, safe_y_max)
 
         zone_shift: Optional[tuple[int, int]] = None
@@ -269,6 +274,47 @@ class ZoneQuotaExecutor:
                                 inside_red = True
                         else:
                             inside_red = True
+
+                # Fallback para objetivos tier=0 (aldeas de progreso / huecos internos):
+                # si el drop quedó > 180 px o fuera de zona segura, buscar el píxel legal más cercano en DeployZone.
+                target_tier_eval = ct_acc.tier if ct_acc is not None else 0
+                cur_drop_dist = math.hypot(float(drop_x) - float(d.center[0]), float(drop_y) - float(d.center[1]))
+                out_of_safe_strip = (
+                    drop_y < safe_y_min
+                    or drop_y > safe_y_max
+                    or not (0 <= drop_y < h and 0 <= drop_x < w)
+                    or hud_mask[drop_y, drop_x] > 0
+                )
+                if (
+                    target_tier_eval == 0
+                    and clean_mask is not None
+                    and has_clean_forbidden
+                    and (inside_red or out_of_safe_strip or cur_drop_dist > 180.0)
+                ):
+                    nearest_pt = _geometry.find_nearest_legal_drop_in_mask(
+                        target_pt=d.center,
+                        deploy_mask=clean_mask,
+                        safe_bounds=safe_bounds_eval,
+                        hud_mask=hud_mask,
+                        red_contour=red_contour,
+                        all_detections=valid_dets,
+                        min_clearance_px=legal_margin_px,
+                        roi_radius_px=320,
+                        prepared_mask=prep_clean_mask,
+                        settings_cfg=cfg,
+                    )
+                    if nearest_pt is not None:
+                        nx, ny = nearest_pt
+                        n_dist = math.hypot(float(nx) - float(d.center[0]), float(ny) - float(d.center[1]))
+                        dz_ok = (
+                            dz_live is None
+                            or dz_live.is_point_deployable(
+                                nx, ny, mask=binary_clean_mask, safety_margin_px=legal_margin_px
+                            )
+                        )
+                        if dz_ok and (inside_red or out_of_safe_strip or n_dist < cur_drop_dist):
+                            drop_x, drop_y = nx, ny
+                            inside_red = False
 
                 if inside_red or drop_y < safe_y_min or drop_y > safe_y_max or hud_mask[drop_y, drop_x] > 0:
                     unreached_targets.append(d)
@@ -790,8 +836,8 @@ class ZoneQuotaExecutor:
             return deployed_n
 
         n_targets = len(reachable_targets)
-        max_dist_t0 = float(atk_cfg_z.get("max_deploy_dist_tier0_px", 200.0))
-        max_dist_enc = float(atk_cfg_z.get("max_deploy_dist_enclosed_px", 280.0))
+        max_dist_t0 = float(atk_cfg_z.get("max_deploy_dist_tier0_px", 420.0))
+        max_dist_enc = float(atk_cfg_z.get("max_deploy_dist_enclosed_px", 200.0))
         for idx_t, (d, (raw_drop_x, raw_drop_y)) in enumerate(reachable_targets):
             if s._troop_inventory.get("goblins", 0) <= 0:
                 log.info("🛑 [%s] Inventario de duendes agotado (0 restantes). Finalizando despliegue de duendes.", zone_name)

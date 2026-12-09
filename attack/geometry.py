@@ -422,6 +422,107 @@ def snap_ray_to_deploy_mask_border(
     return None
 
 
+def find_nearest_legal_drop_in_mask(
+    target_pt: tuple[float, float],
+    deploy_mask: np.ndarray | None,
+    *,
+    safe_bounds: tuple[int, int, int, int] | None = None,
+    hud_mask: np.ndarray | None = None,
+    red_contour: np.ndarray | None = None,
+    all_detections: list | None = None,
+    min_clearance_px: float | None = None,
+    roi_radius_px: int = 320,
+    prepared_mask: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    settings_cfg: dict | None = None,
+) -> tuple[int, int] | None:
+    """
+    Busca el píxel legal más cercano a `target_pt` dentro de un ROI sobre la máscara
+    binaria de `DeployZone` (`0 == desplegable`, incluyendo huecos internos legales),
+    usando `cv2.distanceTransform` para garantizar margen seguro respecto a píxeles prohibidos.
+    """
+    if deploy_mask is None or not isinstance(deploy_mask, np.ndarray) or deploy_mask.ndim != 2 or deploy_mask.size == 0:
+        return None
+    cfg = settings_cfg if settings_cfg is not None else SETTINGS
+    h, w = deploy_mask.shape[:2]
+
+    eff_offset = max(4.0, float(get_sneaky_border_offset_px(cfg)))
+    eff_clearance = float(min_clearance_px) if min_clearance_px is not None else min(8.0, max(4.0, eff_offset * 0.5))
+
+    if safe_bounds is None:
+        safe_y_min = int(cfg.get("attack", {}).get("safe_drop_y_min", 138))
+        safe_y_max = int(cfg.get("attack", {}).get("safe_drop_y_max", 750))
+        safe_bounds = (120, safe_y_min, max(120, w - 120), min(h - 1, safe_y_max))
+    xmin = max(0, int(safe_bounds[0]))
+    ymin = max(0, int(safe_bounds[1]))
+    xmax = min(w - 1, int(safe_bounds[2]))
+    ymax = min(h - 1, int(safe_bounds[3]))
+    if xmax <= xmin or ymax <= ymin:
+        return None
+
+    tx, ty = float(target_pt[0]), float(target_pt[1])
+    rad = max(32, int(roi_radius_px))
+    x0 = max(xmin, int(math.floor(tx - rad)))
+    x1 = min(xmax + 1, int(math.ceil(tx + rad + 1)))
+    y0 = max(ymin, int(math.floor(ty - rad)))
+    y1 = min(ymax + 1, int(math.ceil(ty + rad + 1)))
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    active_hud = (
+        hud_mask
+        if (hud_mask is not None and hud_mask.shape[:2] == (h, w))
+        else get_battle_hud_mask(h, w, include_drop_safe_strip=True)
+    )
+
+    pad = max(16, int(math.ceil(eff_clearance)) + 2)
+    px0 = max(0, x0 - pad)
+    py0 = max(0, y0 - pad)
+    px1 = min(w, x1 + pad)
+    py1 = min(h, y1 + pad)
+
+    roi_deployable = (deploy_mask[py0:py1, px0:px1] == 0).astype(np.uint8)
+    dist_pad = cv2.distanceTransform(roi_deployable, cv2.DIST_L2, 5)
+    dist_roi = dist_pad[(y0 - py0):(y1 - py0), (x0 - px0):(x1 - px0)]
+
+    base_legal = (
+        (deploy_mask[y0:y1, x0:x1] == 0)
+        & (active_hud[y0:y1, x0:x1] == 0)
+    )
+    if all_detections:
+        for det in all_detections:
+            if hasattr(det, "bbox_xyxy"):
+                bx1, by1, bx2, by2 = det.bbox_xyxy
+            else:
+                dcx, dcy = det.center
+                bx1, by1, bx2, by2 = dcx - 25, dcy - 25, dcx + 25, dcy + 25
+            rx1 = max(0, int(bx1) - 8 - x0)
+            ry1 = max(0, int(by1) - 8 - y0)
+            rx2 = min(x1 - x0, int(bx2) + 8 + 1 - x0)
+            ry2 = min(y1 - y0, int(by2) + 8 + 1 - y0)
+            if rx2 > rx1 and ry2 > ry1:
+                base_legal[ry1:ry2, rx1:rx2] = False
+
+    if not np.any(base_legal):
+        return None
+
+    legal_roi = base_legal & (dist_roi >= eff_clearance)
+    if not np.any(legal_roi):
+        legal_roi = base_legal & (dist_roi >= 1.0)
+    if not np.any(legal_roi):
+        legal_roi = base_legal
+
+    ys_rel, xs_rel = np.where(legal_roi)
+    if xs_rel.size == 0:
+        return None
+
+    xs_abs = xs_rel.astype(np.float64) + float(x0)
+    ys_abs = ys_rel.astype(np.float64) + float(y0)
+    d2 = (xs_abs - tx) ** 2 + (ys_abs - ty) ** 2
+
+    best_idx = int(np.argmin(d2))
+    return int(xs_rel[best_idx] + x0), int(ys_rel[best_idx] + y0)
+
+
 def compute_corridor_drop_geometry(
     center_pt: tuple[float, float],
     jump_pt: tuple[int, int],

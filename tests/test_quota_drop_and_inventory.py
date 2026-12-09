@@ -1883,6 +1883,95 @@ class TestFase2ASettleAndFlankROI(unittest.TestCase):
                 self.assertIs(r1, r2)
                 self.assertEqual(spy_dt.call_count, 1)
 
+    def test_progress_base_tier0_uses_nearest_legal_pocket_and_420px_limit(self):
+        """
+        Aldea de progreso: almacén tier=0 con borde exterior > 300 px y hueco legal interno < 60 px.
+        Debe elegir el drop interno cercano y desplegar sin omitirlo.
+        """
+        import copy
+        from types import SimpleNamespace
+        from attack.deployment_strategy import DeploymentStrategy, SETTINGS, clear_cv_caches
+        from vision.yolo_detector import Detection
+
+        strat = DeploymentStrategy.__new__(DeploymentStrategy)
+        strat.device = MagicMock()
+        strat.device.is_mock = True
+        strat.device.width = 2400
+        strat.device.height = 1080
+        strat.device.screenshot.return_value = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        strat.army = None
+        strat.target_resource = "all"
+        strat.include_town_hall = True
+        strat._troop_inventory = {"goblins": 40, "swb": 0, "jump": 0, "haste": 0}
+        strat._cached_goblin_slot_pos = (450, 990)
+        strat._goblins_currently_active = True
+        strat._swb_currently_active = False
+        strat._used_jump_points = []
+        strat._active_jumps = []
+        strat._opened_breaches = set()
+        strat._opened_wall_breaches = []
+        strat._frozen_deploy_masks = {}
+        strat._combat_zones = set()
+        strat._heroes_deployed_in_battle = True
+        strat.has_red_zone_warning = MagicMock(return_value=False)
+        strat._is_goblin_slot_exhausted = MagicMock(return_value=False)
+        strat._raw_click = MagicMock()
+
+        screen = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        # Borde exterior lejano (> 350 px del almacén en (1200, 450))
+        red_rect = np.array([[750, 200], [1650, 200], [1650, 720], [750, 720]], dtype=np.int32)
+        green_rect = np.array([[720, 175], [1680, 175], [1680, 745], [720, 745]], dtype=np.int32)
+
+        # Máscara DeployZone: zona prohibida (255) dentro de [750..1650, 200..720],
+        # pero con un hueco legal interno (0) de 50x50 px justo al lado del almacén (< 60 px).
+        clean_mask = np.zeros((1080, 2400), dtype=np.uint8)
+        clean_mask[200:721, 750:1651] = 255
+        clean_mask[425:475, 1110:1160] = 0  # centro del hueco en (1135, 450) -> 65 px; borde derecho en x=1159 -> 41 px!
+
+        storage = Detection(
+            cls_name="storage_gold",
+            confidence=0.95,
+            bbox_xyxy=(1180, 430, 1220, 470),
+            center=(1200, 450),
+        )
+        # Simular raycast tier=0 que devolvió drop en el borde exterior (> 300 px)
+        acc_target = SimpleNamespace(detection=storage, tier=0, drop_point=(720, 450), first_wall_point=None)
+        acc_res = SimpleNamespace(targets=[acc_target], wall_mask_empty=False, tier_counts={0: 1, 1: 0, 2: 0})
+        acc_map = {id(storage): acc_target}
+
+        cfg = copy.deepcopy(SETTINGS)
+        cfg["attack"]["verify_red_zone_bounce"] = False
+        cfg["attack"]["use_heroes"] = False
+        cfg["attack"]["use_super_wall_breakers"] = False
+        cfg["attack"]["haste_per_breach"] = 0
+        cfg["attack"]["max_deploy_dist_tier0_px"] = 420
+        cfg["attack"]["max_deploy_dist_enclosed_px"] = 200
+
+        drops_log = []
+        clear_cv_caches()
+        with patch("attack.deployment_strategy.SETTINGS", cfg), \
+             patch("attack.deployment_strategy.get_detector", return_value=MagicMock(is_ready=lambda: True)), \
+             patch.object(strat, "_freeze_clean_deploy_mask", return_value=clean_mask), \
+             patch.object(strat, "_resolve_deploy_mask_for_screen", return_value=(clean_mask, None)), \
+             patch.object(strat, "_classify_zone_accessibility", return_value=(acc_res, acc_map)), \
+             patch("time.sleep"):
+            deployed, unreached = strat._execute_single_zone_quota_deploy(
+                zone_name="CENTRO",
+                deployed_drops_log=drops_log,
+                skip_spells=True,
+                precomputed_screen=screen,
+                precomputed_detections=[storage],
+                precomputed_green=green_rect,
+                precomputed_red=red_rect,
+            )
+
+        self.assertGreater(deployed, 0, "El almacén tier=0 en aldea de progreso no debe omitirse")
+        self.assertEqual(len(unreached), 0)
+        self.assertEqual(len(drops_log), 1)
+        drop_pt = drops_log[0]["drop"]
+        drop_dist = float(np.hypot(drop_pt[0] - 1200, drop_pt[1] - 450))
+        self.assertLess(drop_dist, 75.0, f"Debe elegir el hueco legal interno cercano, pero eligió {drop_pt} (dist={drop_dist:.1f})")
+
 
 if __name__ == "__main__":
     unittest.main()
