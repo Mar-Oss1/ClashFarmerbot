@@ -555,11 +555,13 @@ class ClashStateMachine:
             offered = getattr(self, "_attack_offered_loot", None) or {}
             offered_ge = int(offered.get("gold") or 0) + int(offered.get("elixir") or 0)
             stolen_ge = int(gain.get("gold", 0) or 0) + int(gain.get("elixir", 0) or 0)
-            usage = (
-                self.deployer.get_attack_usage_summary()
-                if hasattr(self, "deployer") and hasattr(self.deployer, "get_attack_usage_summary")
-                else {}
-            )
+            last_res = getattr(self, "_last_attack_result", None)
+            if isinstance(last_res, AttackResult) and isinstance(last_res.usage, dict):
+                usage = last_res.usage
+            elif hasattr(self, "strategy_registry"):
+                usage = self.strategy_registry.get(self.active_army_type).get_usage_summary()
+            else:
+                usage = {}
             log.info(
                 "📊 [RESUMEN ATAQUE] ofrecido=%s vs robado=%s | saltos=%d | wb=%d | aceleraciones=%d | tier_counts=%s",
                 f"{offered_ge:,}",
@@ -593,6 +595,7 @@ class ClashStateMachine:
             self._attack_next_count = 0
             self._attack_destruction_pct = None
             self._attack_end_reason = "completed"
+            self._last_attack_result = None
             self._attack_offered_loot = None
 
     def run_forever(self, max_attacks: int | None = None):
@@ -867,6 +870,20 @@ class ClashStateMachine:
                 self.state = BotState.COLLECTING_LOOT
 
         elif self.state == BotState.WAITING_BATTLE_END:
+            attack_res = getattr(self, "_last_attack_result", None)
+            if not isinstance(attack_res, AttackResult):
+                reg = getattr(self, "strategy_registry", None)
+                if reg is None:
+                    reg = build_default_registry(
+                        getattr(self, "device", None),
+                        getattr(self, "vision", None),
+                        getattr(self, "army", None),
+                        sneaky_strategy=getattr(self, "deployer", None),
+                        edrag_strategy=getattr(self, "edrag_deployer", None),
+                    )
+                    self.strategy_registry = reg
+                attack_res = reg.get(self.active_army_type).snapshot_result()
+
             if self.active_army_type == "edrag_rush":
                 edrag_cfg = SETTINGS.get("attack", {}).get("edrag_rush", {})
                 max_sec = edrag_cfg.get("max_battle_duration_sec", 150)
@@ -878,11 +895,11 @@ class ClashStateMachine:
                 runs_dir = str(get_dated_capture_dir(self._resolve_project_path("logs/runs")))
 
                 # Si la estrategia ya activó salida anticipada (meta cumplida / fin / estancamiento durante oleadas)
-                if getattr(self.edrag_deployer, "_early_exit_triggered", False):
-                    allow_early = bool(getattr(self.edrag_deployer, "_allow_early_surrender", True))
-                    early_reason = getattr(self.edrag_deployer, "_early_exit_reason", "early_exit")
-                    self._attack_end_reason = str(early_reason or "early_exit")
-                    self._attack_destruction_pct = getattr(self.edrag_deployer, "_last_damage_pct", None)
+                if attack_res.battle_early_exit:
+                    allow_early = bool(attack_res.allow_surrender)
+                    early_reason = attack_res.end_reason or "early_exit"
+                    self._attack_end_reason = str(early_reason)
+                    self._attack_destruction_pct = attack_res.destruction_pct
                     log.info(
                         "⚡ Salida ágil heredada de EDragStrategy (%s). Cerrando batalla de inmediato...",
                         early_reason,
@@ -894,7 +911,7 @@ class ClashStateMachine:
                     self.state = BotState.COLLECTING_LOOT
                     return
 
-                deploy_start_ts = getattr(self.edrag_deployer, "_combat_deploy_start_ts", None)
+                deploy_start_ts = attack_res.battle_deploy_start_ts
                 t0 = float(deploy_start_ts) if isinstance(deploy_start_ts, (int, float)) else time.monotonic()
 
                 log.info(
@@ -903,8 +920,8 @@ class ClashStateMachine:
                 )
                 last_snap = 0.0
 
-                last_damage: int | None = getattr(self.edrag_deployer, "_last_damage_pct", None)
-                inc_ts = getattr(self.edrag_deployer, "_last_damage_increase_ts", None)
+                last_damage: int | None = int(attack_res.destruction_pct) if attack_res.destruction_pct is not None else None
+                inc_ts = attack_res.last_damage_increase_ts
                 last_damage_increase_time = float(inc_ts) if isinstance(inc_ts, (int, float)) else t0
                 early_exit_triggered = False
                 edrag_end_reason = "timeout"
@@ -1047,11 +1064,7 @@ class ClashStateMachine:
                 min_loot_rate_6s = int(atk_cfg.get("min_loot_rate_6s", 35000))
                 dloot_min_elapsed = float(atk_cfg.get("dloot_exit_min_elapsed_sec", 5.0))
                 last_snap_sneaky = -6.0
-                goblins_exhausted = bool(
-                    self.deployer.are_goblins_exhausted()
-                    if hasattr(self.deployer, "are_goblins_exhausted")
-                    else getattr(self.deployer, "_troop_inventory", {}).get("goblins", 1) <= 0
-                )
+                goblins_exhausted = bool(attack_res.troops_exhausted)
 
                 early_exit = False
                 early_exit_reason_sneaky = "early_loot_exit"

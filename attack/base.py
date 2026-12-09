@@ -35,6 +35,9 @@ class AttackResult:
     yolo_ok: bool | None = None
     wall_seg_ok: bool | None = None
     battle_deploy_start_ts: float | None = None
+    last_damage_increase_ts: float | None = None
+    battle_early_exit: bool = False
+    troops_exhausted: bool = False
 
 
 @runtime_checkable
@@ -50,4 +53,8 @@ class AttackStrategy(Protocol):
 
     def get_usage_summary(self) -> dict[str, Any]:
         """Retorna el resumen de recursos/tropas consumidos en el último ataque."""
+        ...
+
+    def snapshot_result(self) -> AttackResult:
+        """Construye un AttackResult con el estado actual de la estrategia (sin ejecutarla)."""
         ...

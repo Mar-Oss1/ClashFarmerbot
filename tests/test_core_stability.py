@@ -630,6 +630,9 @@ class TestStateMachineCoreStability(unittest.TestCase):
             def get_usage_summary(self):
                 return {}
 
+            def snapshot_result(self):
+                return AttackResult(success=True)
+
         dummy = DummyStrategy()
         self.assertIsInstance(dummy, AttackStrategy)
         reg.register(dummy)
@@ -646,6 +649,55 @@ class TestStateMachineCoreStability(unittest.TestCase):
         self.assertEqual(self.sm._attack_end_reason, "custom_early")
         self.sm.finish_battle_sequence.assert_called_once_with(allow_surrender=True)
         self.assertEqual(self.sm.state, BotState.COLLECTING_LOOT)
+
+    def test_f5_waiting_battle_end_and_telemetry_consume_attack_result_only(self):
+        """F5: WAITING_BATTLE_END y _record_attack_telemetry consumen AttackResult sin leer atributos privados."""
+        import os
+        import tempfile
+        from attack.base import AttackResult
+        from core.circuit_breaker import CircuitBreaker
+        from core.telemetry import Telemetry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tel = Telemetry(db_path=os.path.join(tmpdir, "tel.db"))
+            cb = CircuitBreaker(threshold=3, fails_dir=os.path.join(tmpdir, "fails"), safe_pause_sec=0)
+            sm = ClashStateMachine(self.mock_device, self.mock_vision, telemetry=tel, circuit_breaker=cb)
+            sm.active_army_type = "edrag_rush"
+            sm.state = BotState.WAITING_BATTLE_END
+            sm._attack_in_progress = True
+            sm._attack_start_mono = 10.0
+            sm._attack_offered_loot = {"gold": 800_000, "elixir": 700_000, "dark_elixir": 6_000}
+            sm.finish_battle_sequence = MagicMock()
+
+            # Simular AttackResult ya producido en ATTACKING (con battle_early_exit=True)
+            sm._last_attack_result = AttackResult(
+                success=True,
+                end_reason="target_destruction",
+                early_exit=False,
+                allow_surrender=False,
+                destruction_pct=78.0,
+                usage={"jumps_used": 1, "wb_used": 2, "haste_used": 3, "tier_counts": {0: 4, 1: 2, 2: 0}},
+                battle_early_exit=True,
+            )
+            # Asegurar que NO lee atributos privados de edrag_deployer ni llama get_attack_usage_summary en deployer
+            sm.edrag_deployer._early_exit_triggered = False
+            sm.deployer.get_attack_usage_summary = MagicMock(side_effect=AssertionError("No debe leer deployer directamente"))
+
+            with patch("core.state_machine.save_debug_image_async"), \
+                 patch("core.state_machine.get_dated_capture_dir", return_value=tmpdir):
+                sm._tick()
+
+            sm.finish_battle_sequence.assert_called_once_with(allow_surrender=False)
+            self.assertEqual(sm._attack_end_reason, "target_destruction")
+            self.assertEqual(sm._attack_destruction_pct, 78.0)
+            self.assertEqual(sm.state, BotState.COLLECTING_LOOT)
+
+            sm._record_attack_telemetry(loot_gain={"gold": 600_000, "elixir": 550_000, "dark_elixir": 4_500})
+            self.assertIsNone(sm._last_attack_result)
+            attacks = tel.get_attacks()
+            self.assertEqual(len(attacks), 1)
+            self.assertEqual(attacks[0]["end_reason"], "target_destruction")
+            self.assertEqual(attacks[0]["destruction_pct"], 78.0)
 
 
 if __name__ == "__main__":

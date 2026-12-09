@@ -30,6 +30,12 @@ class SneakyGoblinStrategyAdapter:
 
         success = bool(self._impl.execute_attack())
 
+        return self._build_result(success=success)
+
+    def snapshot_result(self) -> AttackResult:
+        return self._build_result(success=True)
+
+    def _build_result(self, *, success: bool) -> AttackResult:
         immediate_early_exit = bool(getattr(self._impl, "_dloot_early_exit", False))
         if getattr(self._impl, "_exterior_only_exit", False):
             end_reason = (
@@ -44,9 +50,12 @@ class SneakyGoblinStrategyAdapter:
         else:
             end_reason = "completed"
 
-        usage: dict[str, Any] = {}
-        if hasattr(self._impl, "get_attack_usage_summary"):
-            usage = self._impl.get_attack_usage_summary()
+        usage = self.get_usage_summary()
+        troops_exhausted = bool(
+            self._impl.are_goblins_exhausted()
+            if hasattr(self._impl, "are_goblins_exhausted")
+            else getattr(self._impl, "_troop_inventory", {}).get("goblins", 1) <= 0
+        )
 
         return AttackResult(
             success=success,
@@ -56,6 +65,7 @@ class SneakyGoblinStrategyAdapter:
             usage=usage,
             yolo_ok=getattr(self._impl, "_last_yolo_ok", None),
             wall_seg_ok=getattr(self._impl, "_last_wall_seg_ok", None),
+            troops_exhausted=troops_exhausted,
         )
 
     def get_usage_summary(self) -> dict[str, Any]:
@@ -78,6 +88,12 @@ class EDragStrategyAdapter:
             self._impl._yolo_circuit_open = True
 
         success = bool(self._impl.execute_attack())
+        return self._build_result(success=success)
+
+    def snapshot_result(self) -> AttackResult:
+        return self._build_result(success=True)
+
+    def _build_result(self, *, success: bool) -> AttackResult:
         early_triggered = bool(getattr(self._impl, "_early_exit_triggered", False))
         end_reason = (
             str(getattr(self._impl, "_early_exit_reason", "early_exit") or "early_exit")
@@ -91,9 +107,12 @@ class EDragStrategyAdapter:
             early_exit=False,
             allow_surrender=bool(getattr(self._impl, "_allow_early_surrender", True)),
             destruction_pct=getattr(self._impl, "_last_damage_pct", None),
+            usage=self.get_usage_summary(),
             yolo_ok=getattr(self._impl, "_last_yolo_ok", None),
             wall_seg_ok=getattr(self._impl, "_last_wall_seg_ok", None),
             battle_deploy_start_ts=getattr(self._impl, "_combat_deploy_start_ts", None),
+            last_damage_increase_ts=getattr(self._impl, "_last_damage_increase_ts", None),
+            battle_early_exit=early_triggered,
         )
 
     def get_usage_summary(self) -> dict[str, Any]:
