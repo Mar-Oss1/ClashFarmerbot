@@ -47,3 +47,5 @@ logs/telemetry.db
 .agents/
 .gemini/
 ejemplos/img/
+
+docs/
