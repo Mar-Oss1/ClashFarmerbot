@@ -746,6 +746,30 @@ class WallUpgrader:
         unique_btns.sort(key=lambda pt: pt[0])
         return unique_btns
 
+    def _select_upgrade_button(
+        self,
+        upgrade_btns: List[Tuple[int, int]],
+        resource_type: str,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Selecciona el botón de mejora correspondiente al recurso activo a partir de la lista
+        ordenada de izquierda a derecha (Índice 0 = Oro, Índice -1 = Elixir).
+        Retorna None si solo hay botón de Oro en pantalla cuando se solicitó Elixir.
+        """
+        if len(upgrade_btns) >= 2:
+            return upgrade_btns[0] if resource_type == "gold" else upgrade_btns[-1]
+
+        if resource_type == "gold":
+            return upgrade_btns[0]
+
+        # Si solo hay 1 botón y está claramente a la izquierda (Oro), evitar click erróneo
+        if upgrade_btns[0][0] < int(self.device.width * 0.48):
+            log.warning("⚠️ Solo se detectó botón de ORO en pantalla, pero se solicitó ELIXIR. Cancelando intento.")
+            self.device.tap(int(self.device.width * 0.25), int(self.device.height * 0.50))
+            self.last_stop_reason = "elixir_button_missing"
+            return None
+        return upgrade_btns[0]
+
     def _is_cost_affordable(self, screen: np.ndarray, target_pos: Tuple[int, int]) -> bool:
         """
         Evalúa si la cifra de costo encima del botón de mejora está en blanco
@@ -852,39 +876,39 @@ class WallUpgrader:
             self.last_stop_reason = "no_walls_pending"
             return False
 
-        # 3. Esperar y tocar "Upgrade More"
+        # 3. Esperar y tocar "Upgrade More" (con fallback a mejora directa si solo queda 1 muro)
         more_pos = self.vision.wait_for_template(
             self.device.screenshot, self.tpl_upgrade_more, timeout=5, threshold=0.74, zona="MITAD_INFERIOR"
         )
-        if not more_pos:
-            log.warning("⚠️ No apareció el botón 'Upgrade More'.")
-            self.last_stop_reason = "upgrade_more_missing"
-            return False
+        single_wall_fallback = False
+        if more_pos:
+            log.info("🎯 Botón 'Upgrade More' detectado en %s. Tocando...", more_pos)
+            self._controlled_pause("wall_click_delay_sec", 0.06, min_safe_sec=0.05)
+            self.device.tap(*more_pos)
+            self._controlled_pause("wall_ui_settle_sec", 0.28, min_safe_sec=0.20)
 
-        log.info("🎯 Botón 'Upgrade More' detectado en %s. Tocando...", more_pos)
-        self._controlled_pause("wall_click_delay_sec", 0.06, min_safe_sec=0.05)
-        self.device.tap(*more_pos)
-        self._controlled_pause("wall_ui_settle_sec", 0.28, min_safe_sec=0.20)
-
-        # 4. Modo multi-selección dinámica según recursos disponibles
-        screen = self.device.screenshot()
-        upgrade_btns = self._find_upgrade_buttons_left_to_right(screen)
-        if upgrade_btns:
-            if len(upgrade_btns) >= 2:
-                target_pos = upgrade_btns[0] if resource_type == "gold" else upgrade_btns[-1]
+            # 4. Modo multi-selección dinámica según recursos disponibles
+            screen = self.device.screenshot()
+            upgrade_btns = self._find_upgrade_buttons_left_to_right(screen)
+            if upgrade_btns:
+                target_pos = self._select_upgrade_button(upgrade_btns, resource_type)
+                if target_pos is None:
+                    return False
             else:
-                if resource_type == "gold":
-                    target_pos = upgrade_btns[0]
-                else:
-                    # Si solo hay 1 botón y está claramente a la izquierda (Oro), evitar click erróneo
-                    if upgrade_btns[0][0] < int(self.device.width * 0.48):
-                        log.warning("⚠️ Solo se detectó botón de ORO en pantalla, pero se solicitó ELIXIR. Cancelando intento.")
-                        self.device.tap(int(self.device.width * 0.25), int(self.device.height * 0.50))
-                        self.last_stop_reason = "elixir_button_missing"
-                        return False
-                    target_pos = upgrade_btns[0]
+                target_pos = (1030, 842) if resource_type == "gold" else (1240, 840)
         else:
-            target_pos = (1030, 842) if resource_type == "gold" else (1240, 840)
+            log.info("ℹ️ No apareció 'Upgrade More' tras timeout; verificando botón de mejora directa (1 muro restante)...")
+            screen = self.device.screenshot()
+            upgrade_btns = self._find_upgrade_buttons_left_to_right(screen)
+            if not upgrade_btns:
+                log.warning("⚠️ No apareció el botón 'Upgrade More' ni botones de mejora directa.")
+                self.last_stop_reason = "upgrade_more_missing"
+                return False
+            target_pos = self._select_upgrade_button(upgrade_btns, resource_type)
+            if target_pos is None:
+                return False
+            single_wall_fallback = True
+            log.info("🎯 Fallback de 1 muro activado: botón directo de %s detectado en %s.", resource_type.upper(), target_pos)
 
         # Verificar si al menos 1 muro es costeable
         if not self._is_cost_affordable(screen, target_pos):
@@ -894,54 +918,57 @@ class WallUpgrader:
             self.last_stop_reason = "unaffordable"
             return False
 
-        # Localizar botones "+1 Muro" y "-1 Muro"
-        detected_add_pos = self.vision.find_template(screen, self.tpl_add_wall_1, threshold=0.72, zona="MITAD_INFERIOR")
-        add_btn_found_by_tpl = detected_add_pos is not None
-        add_one_pos = detected_add_pos if detected_add_pos else (835, 848)
-
-        remove_one_pos = self.vision.find_template(screen, self.tpl_remove_wall_1, threshold=0.72, zona="MITAD_INFERIOR")
-        if not remove_one_pos:
-            remove_one_pos = (418, 850)
-
         current_walls = 1
-        stop_reason = "pass_limit_reached"
-        while current_walls < eff_max_walls:
-            log.info("➕ Probando añadir muro (+1)... (actuales: %d/%d)", current_walls, eff_max_walls)
-            if current_walls > 1:
-                self._controlled_pause("wall_add_tap_delay_sec", 0.05, min_safe_sec=0.04)
-            self.device.tap(*add_one_pos)
-            self._controlled_pause("wall_add_settle_sec", 0.14, min_safe_sec=0.12)
-            screen = self.device.screenshot()
+        if single_wall_fallback:
+            stop_reason = "single_wall_fallback"
+        else:
+            # Localizar botones "+1 Muro" y "-1 Muro"
+            detected_add_pos = self.vision.find_template(screen, self.tpl_add_wall_1, threshold=0.72, zona="MITAD_INFERIOR")
+            add_btn_found_by_tpl = detected_add_pos is not None
+            add_one_pos = detected_add_pos if detected_add_pos else (835, 848)
 
-            # Recalcular posición del botón por si hubo micro-desplazamiento
-            btns = self._find_upgrade_buttons_left_to_right(screen)
-            if btns:
-                target_pos = btns[0] if resource_type == "gold" else btns[-1]
+            remove_one_pos = self.vision.find_template(screen, self.tpl_remove_wall_1, threshold=0.72, zona="MITAD_INFERIOR")
+            if not remove_one_pos:
+                remove_one_pos = (418, 850)
 
-            if not self._is_cost_affordable(screen, target_pos):
-                log.info(
-                    "🛑 Costo en ROJO detectado: recursos insuficientes para %d muros. Retrocediendo (-1)...",
-                    current_walls + 1
-                )
-                self.device.tap(*remove_one_pos)
+            stop_reason = "pass_limit_reached"
+            while current_walls < eff_max_walls:
+                log.info("➕ Probando añadir muro (+1)... (actuales: %d/%d)", current_walls, eff_max_walls)
+                if current_walls > 1:
+                    self._controlled_pause("wall_add_tap_delay_sec", 0.05, min_safe_sec=0.04)
+                self.device.tap(*add_one_pos)
                 self._controlled_pause("wall_add_settle_sec", 0.14, min_safe_sec=0.12)
-                stop_reason = "insufficient_resources"
-                break
+                screen = self.device.screenshot()
 
-            current_walls += 1
-            log.info("🎯 %d muro(s) seleccionados y verificados como costeables.", current_walls)
+                # Recalcular posición del botón por si hubo micro-desplazamiento
+                btns = self._find_upgrade_buttons_left_to_right(screen)
+                if btns:
+                    target_pos = btns[0] if resource_type == "gold" else btns[-1]
 
-            # Si el botón "+1" se detectaba por plantilla y desapareció (fin de fila/máximo seleccionable), parar ya
-            if add_btn_found_by_tpl and current_walls < eff_max_walls:
-                refreshed_add_pos = self.vision.find_template(
-                    screen, self.tpl_add_wall_1, threshold=0.70, zona="MITAD_INFERIOR"
-                )
-                if refreshed_add_pos:
-                    add_one_pos = refreshed_add_pos
-                else:
-                    log.info("ℹ️ Botón '+1' ya no visible tras %d muro(s) (tope de fila alcanzado).", current_walls)
-                    stop_reason = "add_button_exhausted"
+                if not self._is_cost_affordable(screen, target_pos):
+                    log.info(
+                        "🛑 Costo en ROJO detectado: recursos insuficientes para %d muros. Retrocediendo (-1)...",
+                        current_walls + 1
+                    )
+                    self.device.tap(*remove_one_pos)
+                    self._controlled_pause("wall_add_settle_sec", 0.14, min_safe_sec=0.12)
+                    stop_reason = "insufficient_resources"
                     break
+
+                current_walls += 1
+                log.info("🎯 %d muro(s) seleccionados y verificados como costeables.", current_walls)
+
+                # Si el botón "+1" se detectaba por plantilla y desapareció (fin de fila/máximo seleccionable), parar ya
+                if add_btn_found_by_tpl and current_walls < eff_max_walls:
+                    refreshed_add_pos = self.vision.find_template(
+                        screen, self.tpl_add_wall_1, threshold=0.70, zona="MITAD_INFERIOR"
+                    )
+                    if refreshed_add_pos:
+                        add_one_pos = refreshed_add_pos
+                    else:
+                        log.info("ℹ️ Botón '+1' ya no visible tras %d muro(s) (tope de fila alcanzado).", current_walls)
+                        stop_reason = "add_button_exhausted"
+                        break
 
         # 5. Tocar botón Upgrade con los muros costeables seleccionados
         if stop_reason == "insufficient_resources":

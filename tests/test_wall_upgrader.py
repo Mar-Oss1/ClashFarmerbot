@@ -739,6 +739,39 @@ class TestUpgradeWallFlow(unittest.TestCase):
             success = self.upgrader.upgrade_wall("elixir", max_walls=2, source_level=18, target_level=19)
             self.assertTrue(success, "La mejora 18->19 debe completarse exitosamente")
 
+    def test_single_remaining_wall_fallback_without_upgrade_more(self):
+        """
+        Si solo queda 1 muro y no aparece 'Upgrade More', debe detectar el botón de mejora
+        directa (oro/elixir), hacer clic para mejorar ese único muro y no abortar el ciclo.
+        """
+        self.mock_vision.find_template.side_effect = lambda screen, tpl, threshold=None, zona=None: (
+            (1850, 950) if "build_btn" in tpl
+            else (1800, 100) if "build_filter_btn" in tpl
+            else (1600, 400) if "wall_row" in tpl
+            else (960, 540) if "dialog_confirm" in tpl
+            else None
+        )
+
+        # upgrade_more ausente (retorna None)
+        self.mock_vision.wait_for_template.side_effect = lambda fn, tpl, timeout=None, threshold=None, zona=None, **kw: (
+            (1500, 380) if "filter_elixir_off" in tpl
+            else (1500, 450) if "filter_perm_off" in tpl
+            else None
+        )
+
+        with patch.object(self.upgrader, "_is_cost_affordable", return_value=True), \
+             patch.object(self.upgrader, "_find_upgrade_buttons_left_to_right", return_value=[(1030, 842), (1240, 840)]):
+            results = self.upgrader.upgrade_walls_sequence(resources=["elixir"], source_level=18, target_level=19)
+
+        self.assertEqual(results, {"elixir": True}, "El ciclo no debe abortar cuando queda 1 solo muro")
+        self.assertEqual(self.upgrader.last_upgraded_count, 1)
+        self.assertEqual(self.upgrader.last_stop_reason, "single_wall_fallback")
+
+        tapped_coords = [c.args for c in self.mock_device.tap.call_args_list]
+        self.assertIn((1240, 840), tapped_coords, "Debe pulsar el botón directo de mejora con Elixir")
+        self.assertIn((960, 540), tapped_coords, "Debe confirmar el diálogo si aparece")
+        self.assertNotIn((835, 848), tapped_coords, "No debe intentar pulsar '+1' en el fallback de 1 muro")
+
 
 class TestLedgerDynamicIntegration(unittest.TestCase):
     """Pruebas de la integración dinámica de Ledger con la estrategia de muros."""
